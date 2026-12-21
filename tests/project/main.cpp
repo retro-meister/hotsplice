@@ -73,6 +73,7 @@ int main()
     config.on_event = on_event;
     bool automatic = getenv("TEST_AUTOMATIC") != nullptr;
     config.mode = automatic ? SPLICE_MODE_AUTOMATIC : SPLICE_MODE_SYNCHRONIZED;
+    config.no_file_watching = getenv("TEST_MANUAL") != nullptr;
     bool ok = splice_init(&config);
     splice_install_crash_handler(nullptr, nullptr);
     printf("start ok=%d compute=%d other=%d\n", ok, logic_compute(), other_value());
@@ -98,6 +99,8 @@ int main()
             splice_reoptimize_all();
         if (triggered("debugger"))
             splice_debugger_reload();
+        if (triggered("reload_now"))
+            printf("reload_now=%d\n", splice_reload_now(30000));
         if (triggered("crash"))
         {
             logic_crash(nullptr);

@@ -163,5 +163,16 @@ never "no variable lost its value" " back=[1-9]"
 never "no thread saw a wrong result" " thread_errors=[1-9]"
 stop
 
+echo "== Reloading only on request"
+start TEST_MANUAL=1
+expect "the program starts" "tick compute=5 "
+edit logic.cpp "return 5;" "return 6;"
+sleep 2
+never "nothing reloads until asked" "tick compute=6 "
+touch "$work/build/reload_now"
+expect "splice_reload_now() builds and applies before it returns" "^reload_now=1"
+expect "the change is in place" "tick compute=6 "
+stop
+
 if [ $failures -eq 0 ]; then echo "All checks passed"; else echo "$failures check(s) failed. Log: $log"; fi
 exit $((failures > 0))
