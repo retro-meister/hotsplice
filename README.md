@@ -103,7 +103,8 @@ so you can debug that file in an optimized build. `splice_reoptimize_all()` puts
 **Crash recovery.** `splice_install_crash_handler(NULL, NULL)` catches a crash and asks on the terminal what to do:
 leave the function, skip the instruction, disable the instruction, or crash. You can fix the code and save while it
 waits; the fix is loaded before the program continues. Pass your own handler to decide in code. Set the environment
-variable `SPLICE_CRASH_ACTION` to `leave`, `skip`, `disable` or `pass` to answer without a terminal.
+variable `SPLICE_CRASH_ACTION` to `leave`, `skip`, `disable` or `pass` to answer without a terminal. When the program
+runs under a debugger, the debugger sees the crash first.
 
 **Reload from a debugger.** While stopped at a breakpoint, run `expr (void)splice_debugger_reload()` in lldb or
 `call (void)splice_debugger_reload()` in gdb.

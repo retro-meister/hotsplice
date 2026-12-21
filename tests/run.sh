@@ -13,7 +13,8 @@ rm -rf "$work"
 mkdir -p "$work"
 cp -R "$splice_dir/tests/project" "$work/project"
 src=$work/project
-cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=${TEST_BUILD_TYPE:-Debug} -DSPLICE_DIR="$splice_dir" > "$work/configure.txt" 2>&1 &&
+# TEST_CMAKE_ARGS adds settings, for example to try other compiler or linker flags.
+cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=${TEST_BUILD_TYPE:-Debug} -DSPLICE_DIR="$splice_dir" ${TEST_CMAKE_ARGS:-} > "$work/configure.txt" 2>&1 &&
     cmake --build "$work/build" > "$work/build.txt" 2>&1 || { echo "FAIL: the test project did not build"; tail -20 "$work/build.txt"; exit 1; }
 
 # Starts the program in the build folder; extra arguments are environment settings.
