@@ -19,8 +19,9 @@ function(splice_enable)
         endif()
 
         if(MSVC)
-            # /Z7 keeps debug info in each object. /Gy and /Gw give every function and variable its own section.
-            target_compile_options(${target} PRIVATE "$<${on}:/Z7;/Gy;/Gw>")
+            # /Gy and /Gw give every function and variable its own section. Debug information must be on (/Zi or
+            # /Z7), which CMake's Debug and RelWithDebInfo configurations already do.
+            target_compile_options(${target} PRIVATE "$<${on}:/Gy;/Gw>")
             if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
                 target_compile_options(${target} PRIVATE "$<${on}:-hotpatch>")
             endif()

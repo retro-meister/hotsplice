@@ -462,7 +462,9 @@ static void build_changed()
 // and only old code that is still running calls the old ones. So the old ones are left as they are.
 static bool symbol_is_compiler_piece(const char *name)
 {
-    static const char *const marks[] = {".cold", ".part.", ".isra.", ".constprop.", ".lto_priv.", "OUTLINED_FUNCTION_", "clang_call_terminate"};
+    // The last four are MSVC's: the catch blocks, clean-up code and exception filters it moves out of a function.
+    static const char *const marks[] = {".cold", ".part.", ".isra.", ".constprop.", ".lto_priv.", "OUTLINED_FUNCTION_", "clang_call_terminate",
+                                        "::catch$", "::dtor$", "::fin$", "::filt$"};
     for (u32 i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
         if (strstr(name, marks[i]))
             return true;

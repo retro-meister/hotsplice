@@ -232,20 +232,41 @@ static bool compiler_is_msvc_style(const Command *command)
     return str_starts(name, "cl.") || str_eq(name, "cl") || str_starts(name, "clang-cl");
 }
 
+// Microsoft's own compiler, as opposed to clang-cl, which takes the same options but not all of them.
+static bool compiler_is_cl(const Command *command)
+{
+    const char *name = path_file_name(command->arguments.data[0]);
+    return str_starts(name, "cl.") || str_eq(name, "cl");
+}
+
 // Builds the argument list that compiles this command's file into `object`, with dependencies written to `depfile`.
 // The returned strings belong to the command or are fresh copies; the caller frees only the array.
 static void command_for_patch(const Command *command, const char *object, const char *depfile, bool deoptimize, const char *extra_flags,
                               Array<char *> *out)
 {
     bool msvc = compiler_is_msvc_style(command);
+    // A precompiled header (/Yu) can only be used with the debug settings it was made with, so those are kept:
+    // the object then shares the build's debug database, and /FS lets it do so while a build is running.
+    // Of several debug settings the compiler obeys the last and warns about the others, so only the last is passed.
+    bool precompiled = false;
+    u32 debug_setting = command->arguments.count;
+    for (u32 i = 0; msvc && i < command->arguments.count; i++)
+    {
+        const char *argument = command->arguments.data[i];
+        precompiled = precompiled || ((argument[0] == '/' || argument[0] == '-') && str_starts(argument + 1, "Yu"));
+        if (argument_is(argument, nullptr, "/Zi") || argument_is(argument, nullptr, "/ZI") || argument_is(argument, nullptr, "/Z7"))
+            debug_setting = i;
+    }
     for (u32 i = 0; i < command->arguments.count; i++)
     {
         char *argument = command->arguments.data[i];
         if (msvc)
         {
-            // /Fo and /Fd name the object and the debug database; both are replaced below. /showIncludes output would
-            // only add noise. /Zi and /ZI become /Z7 so the debug info travels inside the object.
-            if ((argument[0] == '/' || argument[0] == '-') && (str_starts(argument + 1, "Fo") || str_starts(argument + 1, "Fd")))
+            // /Fo and /Fd name the object and the debug database. The object is replaced below, and so is the
+            // database: /Zi and /ZI become /Z7, which keeps the debug info inside the object. /showIncludes output
+            // would only add noise.
+            bool is_option = argument[0] == '/' || argument[0] == '-';
+            if (is_option && (str_starts(argument + 1, "Fo") || (!precompiled && str_starts(argument + 1, "Fd"))))
             {
                 if (!argument[3] && i + 1 < command->arguments.count)
                     i++;
@@ -253,11 +274,15 @@ static void command_for_patch(const Command *command, const char *object, const 
             }
             if (argument_is(argument, nullptr, "/showIncludes") || argument_is(argument, nullptr, "/FS"))
                 continue;
-            if (argument_is(argument, nullptr, "/Zi") || argument_is(argument, nullptr, "/ZI"))
+            if (argument_is(argument, nullptr, "/Zi") || argument_is(argument, nullptr, "/ZI") || argument_is(argument, nullptr, "/Z7"))
             {
-                array_push(out, str_copy("/Z7"));
+                if (i == debug_setting)
+                    array_push(out, precompiled ? argument : str_copy("/Z7"));
                 continue;
             }
+            // With /GL the object holds no machine code; that is left to the linker, and a patch needs it now.
+            if (argument_is(argument, nullptr, "/GL"))
+                continue;
             if (deoptimize && (argument[0] == '/' || argument[0] == '-') && argument[1] == 'O' && !str_eq(argument + 1, "Od"))
                 continue;
             if (deoptimize && (argument[0] == '/' || argument[0] == '-') && str_starts(argument + 1, "RTC"))
@@ -280,6 +305,8 @@ static void command_for_patch(const Command *command, const char *object, const 
         array_push(out, str_printf("/Fo%s", object));
         array_push(out, str_copy("/sourceDependencies"));
         array_push(out, str_copy(depfile));
+        if (precompiled)
+            array_push(out, str_copy("/FS"));
         if (deoptimize)
             array_push(out, str_copy("/Od"));
     }
@@ -305,9 +332,55 @@ static void command_for_patch(const Command *command, const char *object, const 
     array_push(out, (char *)nullptr);
 }
 
+// cl.exe prints the name of the file it compiles before anything else. Removes that line, so that a compile
+// without warnings has no output.
+static void command_clean_output(const Command *command, Builder *output)
+{
+    const char *name = path_file_name(command->file);
+    size_t length = strlen(name);
+    if (!compiler_is_msvc_style(command) || output->count < length)
+        return;
+    for (size_t i = 0; i < length; i++)
+    {
+        char a = output->data[i], b = name[i];
+        if ((a >= 'A' && a <= 'Z' ? a + 32 : a) != (b >= 'A' && b <= 'Z' ? b + 32 : b))
+            return;
+    }
+    if (output->data[length] == '\r')
+        length++;
+    if (output->data[length] != '\n')
+        return;
+    length++;
+    memmove(output->data, output->data + length, output->count - length + 1);
+    output->count -= (u32)length;
+}
+
 // Builds the argument list that only lists the headers this command's file includes, into `depfile`.
 static void command_for_dependencies(const Command *command, const char *depfile, Array<char *> *out)
 {
+    if (compiler_is_cl(command))
+    {
+        // /Zs stops after checking the code, so no object is written.
+        for (u32 i = 0; i < command->arguments.count; i++)
+        {
+            char *argument = command->arguments.data[i];
+            bool is_option = argument[0] == '/' || argument[0] == '-';
+            if (is_option && (str_starts(argument + 1, "Fo") || str_starts(argument + 1, "Fd")))
+            {
+                if (!argument[3] && i + 1 < command->arguments.count)
+                    i++;
+                continue;
+            }
+            if (argument_is(argument, nullptr, "/showIncludes") || argument_is(argument, nullptr, "/FS"))
+                continue;
+            array_push(out, argument);
+        }
+        array_push(out, str_copy("/Zs"));
+        array_push(out, str_copy("/sourceDependencies"));
+        array_push(out, str_copy(depfile));
+        array_push(out, (char *)nullptr);
+        return;
+    }
     for (u32 i = 0; i < command->arguments.count; i++)
     {
         char *argument = command->arguments.data[i];
@@ -378,7 +451,8 @@ static void depfile_read_msvc(const char *text, Array<char *> *dependencies)
         char *path = json_string(&json);
         if (path)
         {
-            array_push(dependencies, path_join("", path));
+            // MSVC writes these paths in lower case. The real path has the case every other path here has.
+            array_push(dependencies, os_real_path(path));
             free(path);
         }
         json_take(&json, ',');
