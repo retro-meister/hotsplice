@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 add_subdirectory(${SPLICE_DIR} splice)
 
 add_library(helper STATIC helper.cpp)
-add_executable(host main.cpp logic.cpp other.c)
+add_executable(host main.cpp logic.cpp rich.cpp other.c)
 target_link_libraries(host PRIVATE helper)
 splice_enable(host helper)
 target_compile_definitions(host PRIVATE TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

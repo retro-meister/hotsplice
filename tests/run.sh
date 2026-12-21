@@ -94,6 +94,11 @@ expect "a call to a static function in the same file works" " extra=42 "
 edit other.c "return 5 +" "return 6 +"
 expect "a changed C file takes effect" " other=6 "
 
+edit rich.cpp "return value * 2;" "return value * 3;"
+expect "a lambda changes, in a file using containers and exceptions" " rich=25$"
+edit rich.cpp "return side * side;" "return side * side + 1;"
+expect "a virtual function changes for an object made by old code" " rich=26$"
+
 edit logic.cpp "return value + 1;" "return value + 2;"
 expect "a function changes while other threads are running it" " spin=2 spins=[1-9]"
 

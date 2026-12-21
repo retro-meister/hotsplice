@@ -84,7 +84,7 @@ int main()
         thread = std::thread(spin_thread);
 
     Thing thing = {1};
-    int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, last_helper = 0, went_back = 0, recovered = 0;
+    int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, last_helper = 0, last_rich = 0, went_back = 0, recovered = 0;
     for (int tick = 0; tick < 3000 && !triggered("stop"); tick++)
     {
         if (!automatic)
@@ -116,10 +116,13 @@ int main()
         int helper = helper_calls();
         went_back += (last_helper && helper != last_helper + 1) || helper < 500 || logic_constructed() != 142;
         last_helper = helper;
+        int rich = rich_value(), rich_count = rich_calls();
+        went_back += last_rich && rich_count != last_rich + 1;
+        last_rich = rich_count;
         printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u spin=%d spins=%ld "
-               "thread_errors=%d\n",
+               "thread_errors=%d rich=%d\n",
                compute, logic_table(), logic_header(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
-               splice_status().generation, logic_spin(0), spins.load(), thread_errors.load());
+               splice_status().generation, logic_spin(0), spins.load(), thread_errors.load(), rich);
         fflush(stdout);
         sleep_ms(50);
     }

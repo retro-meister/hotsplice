@@ -10,7 +10,7 @@ It is free and open source (MIT), and it is a library you link into your own pro
 |---|---|---|
 | macOS arm64 | Apple clang | Tested |
 | Linux x64 | gcc, clang | Tested |
-| Windows x64 | MSVC | See [Windows](#windows) |
+| Windows x64 | MSVC | Tested |
 
 ## Quick start (CMake)
 
@@ -48,12 +48,15 @@ your own code with:
 
 | | Flags |
 |---|---|
-| Everywhere | `-DSPLICE_ENABLED=1 -g -fno-omit-frame-pointer` |
-| arm64 | `-fpatchable-function-entry=5,4` |
-| x64 | `-fpatchable-function-entry=18,16 -falign-functions=16` |
+| gcc and clang, everywhere | `-DSPLICE_ENABLED=1 -g -fno-omit-frame-pointer` |
+| gcc and clang, arm64 | `-fpatchable-function-entry=5,4` |
+| gcc and clang, x64 | `-fpatchable-function-entry=18,16 -falign-functions=16` |
+| MSVC, compiling | `/DSPLICE_ENABLED=1 /Zi /Gy` (`/Z7` works too) |
+| MSVC, linking | `/DEBUG /FUNCTIONPADMIN:16 /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO` |
 
-A `compile_commands.json` must exist in the build folder or a parent of the executable's folder. Pass its path in
-`Splice_Config.compile_commands` if it is somewhere else.
+On macOS and Linux a `compile_commands.json` must exist in the executable's folder or one above it. Pass its path
+in `Splice_Config.compile_commands` if it is somewhere else. On Windows it is optional: MSVC records every compile
+command in the PDB, and Splice reads them from there when it finds no `compile_commands.json`.
 
 ## What a reload does
 
@@ -69,33 +72,115 @@ A compile error leaves the old code running and reports the compiler's output. F
 
 ### Limits
 
-- **Struct layout.** Data in memory is not converted. If you add a field to a struct that objects already use, old
-  objects have the old layout. Destroy and recreate them in the `PATCH_BEGIN` and `PATCH_END` events, or use
-  hot-restart.
+- **Struct layout.** Data in memory is not converted, so objects made before a reload keep the shape they had.
+  See [Changing a struct](#changing-a-struct).
 - **Code that is already running.** A function that is on the stack keeps running its old code until it returns.
   This includes `main` and your main loop, so put the work in functions the loop calls.
-- **New globals that need a constructor** or a run-time initial value start zeroed. Hot-restart picks them up.
+- **New globals that need a constructor** or a run-time initial value start zeroed, and stay that way until the
+  program is built normally again. A static inside a function does not have this limit: it is initialized the
+  first time the function runs.
 - **New thread-local variables** are not supported. Existing ones work.
 - **Optimized builds** work, with the limits optimization brings: code inlined into a function changes only when
   that function is reloaded too, and a variable the optimizer removed or split apart is new to the program when a
   hot-deoptimized file refers to it.
 - **Shared libraries** your project builds are not reloaded. The executable and the static libraries linked into it
   are.
+- **Precompiled headers.** A change to a header inside a precompiled header needs a normal build.
+- **Windows only.** A patch cannot call a function from a DLL the program does not already import; that gives an
+  error asking for a rebuild. Hot-restart starts a new process, so a debugger attached to the old one does not
+  follow. A stack overflow is not recovered by the crash handler.
+
+## Changing a struct
+
+A reload replaces code. It does not touch the objects already in memory. That matters when you change the shape
+of a struct:
+
+```c
+typedef struct Particle {
+    float x, y;
+    float life;      // added while the program runs
+} Particle;
+```
+
+After the reload every function reads `life` at its new place in the struct, but the particles allocated earlier
+are still the old size and have no such field. Reading it gives garbage. You have two ways to deal with this.
+
+### 1. Rebuild the objects around the reload
+
+Splice tells you when the swap happens. Just before it, `PATCH_BEGIN` is sent: the old code is still running, so
+this is the moment to free the objects, or to save what you need from them in a form that does not depend on the
+struct. Just after it, `PATCH_END` is sent: the new code is running, so this is the moment to create them again.
+
+```c
+static void on_event(void *user, const Splice_Event *event)
+{
+    Game *game = user;
+    if (event->kind == SPLICE_EVENT_PATCH_BEGIN)
+        particles_free(game);       // old code, old struct
+    if (event->kind == SPLICE_EVENT_PATCH_END)
+        particles_create(game);     // new code, new struct
+}
+
+Splice_Config config = {0};
+config.on_event = on_event;
+config.user = &game;
+splice_init(&config);
+```
+
+`PATCH_END` arrives even when applying the patch failed (`event->ok` is false and the old code stays), so create
+the objects again either way. In synchronized mode both events are sent on your thread, inside `splice_poll()`.
+`event->files` lists the source files in the patch if you want to react only to some.
+
+This keeps the program running and keeps all the state you did not throw away. It suits a few known systems you
+iterate on a lot.
+
+### 2. Hot-restart
+
+Hot-restart ends the process and starts the same executable again, with the same arguments. The new process loads
+every edit you have made as soon as it calls `splice_init()`, so everything created after that is created by the
+new code. Nothing is recompiled, so it takes about as long as starting the program.
+
+```c
+if (key_pressed(KEY_F5))
+    splice_request_restart();
+
+// once per frame, at a point where it is safe to stop:
+if (splice_wants_restart())
+{
+    save_settings();
+    splice_restart(NULL);   // does not return
+}
+```
+
+You lose whatever was in memory, unless you save it and load it again yourself. It suits changes that touch a lot
+of data at once, where rebuilding objects by hand is not worth it.
+
+Two things come from the executable as it was last built, and no reload or hot-restart changes them:
+
+- **`main` itself, and anything that runs before `splice_init()`.** `main` is already running when the edits are
+  loaded. Keep it tiny: call `splice_init()`, then call another function that does the real work. That function,
+  its local variables and everything it calls are then the new versions.
+- **The storage of global variables.** A global that holds a struct directly, such as `static Game game;`, has its
+  size fixed when the executable is linked. If the struct grows, new code writes past the end of it. After changing
+  the layout of a struct that a global holds directly, do a normal build. If you want hot-restart to cover your
+  main state, allocate it instead (`Game *game = calloc(1, sizeof(Game));`) in code that runs after
+  `splice_init()`.
 
 ## Features
 
 **Two modes.** In synchronized mode (the default) new code is applied only inside `splice_poll()`, so it never
 changes in the middle of a frame. In automatic mode Splice applies it from its own thread as soon as it is built.
 
-**Events.** `Splice_Config.on_event` receives log lines and each step of a reload: compile, link, patch. Use
-`PATCH_BEGIN` and `PATCH_END` to save and rebuild state that depends on the code.
+**Events.** `Splice_Config.on_event` receives log lines and each step of a reload: compile, link, patch. Two of
+them matter most: `PATCH_BEGIN` is sent just before the code is swapped and `PATCH_END` just after. See
+[Changing a struct](#changing-a-struct) for what they are for.
 
 **Manual reload.** `splice_request_reload()` checks for changes now. `splice_reload_now(timeout_ms)` builds and
 applies before it returns. Set `no_file_watching` to reload only on request.
 
-**Hot-restart.** `splice_request_restart()` starts the program again with every patch already applied. Use it for
-changes a reload cannot make, such as a struct layout. After a normal restart Splice also reapplies the previous
-run's patches as long as the executable has not been rebuilt.
+**Hot-restart.** Starts the program again with every edit already in place, without a full build. See
+[Changing a struct](#changing-a-struct). After any restart Splice also reapplies the previous run's patches, as long
+as the executable has not been rebuilt since.
 
 **Hot-deoptimize.** `splice_set_optimized(file, false)` rebuilds one file without optimizations and patches it in,
 so you can debug that file in an optimized build. `splice_reoptimize_all()` puts everything back.
@@ -135,7 +220,8 @@ Patches are ordinary shared libraries with debug information, so a debugger show
 ## Tests
 
 `tests/run.sh <splice folder> <work folder>` builds a small program, edits its sources while it runs and checks
-what it prints. `ctest` runs the same thing. `TEST_BUILD_TYPE=RelWithDebInfo` tests an optimized build.
+what it prints. On Windows the same checks are in `python tests\run_windows.py <splice folder> <work folder>`.
+`ctest` runs whichever fits. `TEST_BUILD_TYPE=RelWithDebInfo` tests an optimized build.
 
 ## License
 

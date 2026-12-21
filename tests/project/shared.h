@@ -28,6 +28,8 @@ int logic_header();
 int logic_spin(int value);
 int logic_constructed();
 int helper_calls();
+int rich_value();
+int rich_calls();
 int logic_thread_local();
 int helper_value();
 void logic_crash(int *pointer);
