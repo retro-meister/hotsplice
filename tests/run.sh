@@ -102,7 +102,9 @@ edit logic.cpp "return added++;" "return 1000 + added++;"
 expect "a variable added by a patch keeps its value in the next patch" " extra=10[1-9][0-9] "
 
 edit logic.cpp "return 2;" "return 2 +;"
-expect "a compile error is reported" "event COMPILE_END ok=0 .*error"
+# The compiler's message can start on a later line of the event's output than the event's own line.
+expect "a compile error is reported with the compiler's message" "error: "
+if grep -q "^event COMPILE_END ok=0 " "$log"; then echo "ok:   the failed compile is reported as failed"; else echo "FAIL: the failed compile is reported as failed"; failures=$((failures + 1)); fi
 expect "the old code keeps running after a compile error" "tick compute=2 "
 edit logic.cpp "return 2 +;" "return 3;"
 expect "fixing the error reloads" "tick compute=3 "

@@ -23,6 +23,7 @@ int logic_calls();
 int logic_table();
 int logic_local();
 int logic_extra();
+int logic_header();
 int logic_thread_local();
 int helper_value();
 void logic_crash(int *pointer);

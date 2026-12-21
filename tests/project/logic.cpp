@@ -33,3 +33,5 @@ void logic_crash(int *pointer)
 {
     *pointer = 1;
 }
+
+int logic_header() { return header_value(); }

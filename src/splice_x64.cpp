@@ -25,7 +25,16 @@ static bool arch_redirect(u64 entry, u64 target, Array<Code_Write> *pads, Array<
     const u8 *code = (const u8 *)entry;
     bool pad_used = code[-14] == 0xff && code[-13] == 0x25 && memcmp(code - 12, "\0\0\0\0", 4) == 0;
     bool entry_used = code[0] == 0xeb && code[1] == 0xf0;
-    if ((pad_used && entry_used) || x64_is_padding(code - 14, 14))
+    if (pad_used && entry_used)
+    {
+        // Already redirected: only the address changes. As a single 8-byte write it cannot be seen half-done by a
+        // thread that is taking the jump, unless it happens to straddle two cache lines.
+        Code_Write address = {entry - 8, 8, {}};
+        memcpy(address.bytes, &target, 8);
+        array_push(pads, address);
+        return true;
+    }
+    if (x64_is_padding(code - 14, 14))
     {
         Code_Write pad = {entry - 14, 14, {0xff, 0x25, 0, 0, 0, 0}};
         memcpy(pad.bytes + 6, &target, 8);

@@ -292,6 +292,13 @@ static void command_for_patch(const Command *command, const char *object, const 
         array_push(out, str_copy(depfile));
         if (deoptimize)
             array_push(out, str_copy("-O0"));
+#if defined(__linux__)
+        // A patch is linked as position-independent code. Giving every function and variable a section of its
+        // own lets Splice tell which variable each reference in the object is to.
+        array_push(out, str_copy("-fPIE"));
+        array_push(out, str_copy("-ffunction-sections"));
+        array_push(out, str_copy("-fdata-sections"));
+#endif
     }
     if (extra_flags && extra_flags[0])
         split_command_line(extra_flags, false, out);

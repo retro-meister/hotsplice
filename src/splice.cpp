@@ -415,7 +415,9 @@ static void build_changed()
     patch.library = str_printf("%s/patch.%llx.%u%s", ctx.cache, (unsigned long long)ctx.session, ++ctx.patch_count,
                                PLATFORM_LIBRARY_SUFFIX);
     Array<char *> link = {};
+    os_lock(&ctx.mutex); // The link command may look things up in the program's symbol table.
     platform_link_command(&ctx.commands[(u32)link_command], patch.units.data, patch.units.count, patch.library, &link);
+    os_unlock(&ctx.mutex);
     Builder output = {};
     event_simple(SPLICE_EVENT_LINK_BEGIN, true, nullptr, nullptr, 0);
     bool linked = os_run(link.data, ctx.cache, &output);
@@ -860,6 +862,11 @@ extern "C" bool splice_init(const Splice_Config *config)
         builder_free(&error);
         return false;
     }
+#if defined(__linux__)
+    // On Linux the program's symbol table does not say which source file a symbol came from. The object files
+    // named by the compile commands do.
+    elf_assign_units(&image, &ctx.commands);
+#endif
     ctx.commands_folder = path_folder(commands_path);
     ctx.cache = ctx.config.cache_dir ? os_real_path(ctx.config.cache_dir) : str_printf("%s/.splice", ctx.commands_folder);
     os_make_folders(ctx.cache);

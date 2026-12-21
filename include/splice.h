@@ -181,16 +181,15 @@ static inline void splice_debugger_reload(void) {}
 #ifdef __cplusplus
 }
 
-namespace splice {
-// Starts Splice for as long as the object lives.
-struct Session {
+// Starts Splice for as long as the object lives. (Not in a namespace called splice: Linux declares a function
+// with that name.)
+struct Splice_Session {
     bool ok;
-    explicit Session(const Splice_Config *config = nullptr) : ok(splice_init(config)) {}
-    ~Session() { splice_shutdown(); }
-    Session(const Session &) = delete;
-    Session &operator=(const Session &) = delete;
+    explicit Splice_Session(const Splice_Config *config = nullptr) : ok(splice_init(config)) {}
+    ~Splice_Session() { splice_shutdown(); }
+    Splice_Session(const Splice_Session &) = delete;
+    Splice_Session &operator=(const Splice_Session &) = delete;
 };
-}
 #endif
 
 #endif

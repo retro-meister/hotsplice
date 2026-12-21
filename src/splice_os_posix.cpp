@@ -370,7 +370,17 @@ static bool os_write_code(Code_Write *writes, u32 count)
         if (ok)
         {
             for (u32 i = start; i < end; i++)
-                memcpy((void *)split[i].address, split[i].bytes, split[i].size);
+            {
+                if (split[i].size == 8)
+                {
+                    // One store, so other threads see the old value or the new one and nothing in between.
+                    u64 value;
+                    memcpy(&value, split[i].bytes, 8);
+                    *(volatile u64 *)split[i].address = value;
+                }
+                else
+                    memcpy((void *)split[i].address, split[i].bytes, split[i].size);
+            }
             mprotect((void *)page, page_size, PROT_READ | PROT_EXEC);
             __builtin___clear_cache((char *)page, (char *)(page + page_size));
         }

@@ -78,7 +78,7 @@ int main()
         last_total = shared_total;
         last_thread = per_thread;
         printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u\n", compute,
-               logic_table(), header_value(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
+               logic_table(), logic_header(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
                splice_status().generation);
         fflush(stdout);
         sleep_ms(50);
