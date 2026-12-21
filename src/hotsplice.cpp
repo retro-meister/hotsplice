@@ -1,13 +1,13 @@
-// Splice: reload changed C and C++ functions in a running program.
+// hotsplice: reload changed C and C++ functions in a running program.
 //
 // This is the only file to compile. It includes the others:
-//   splice_base.cpp      memory, arrays, strings, paths
-//   splice_os_*.cpp      files, threads, child processes, writing into code
-//   splice_commands.cpp  compile_commands.json and dependency files
-//   splice_program.cpp   the table of the program's functions and variables
-//   splice_arm64.cpp     machine code for arm64        splice_x64.cpp  for x64
-//   splice_macho.cpp     macOS                         splice_elf.cpp  Linux        splice_pe.cpp  Windows
-//   splice_crash_*.cpp   crash recovery
+//   hotsplice_base.cpp      memory, arrays, strings, paths
+//   hotsplice_os_*.cpp      files, threads, child processes, writing into code
+//   hotsplice_commands.cpp  compile_commands.json and dependency files
+//   hotsplice_program.cpp   the table of the program's functions and variables
+//   hotsplice_arm64.cpp     machine code for arm64        hotsplice_x64.cpp  for x64
+//   hotsplice_macho.cpp     macOS                         hotsplice_elf.cpp  Linux        hotsplice_pe.cpp  Windows
+//   hotsplice_crash_*.cpp   crash recovery
 //
 // How a reload works:
 //   1. A thread watches the program's source files and the headers they include.
@@ -16,9 +16,9 @@
 //   4. The patch is made to use the program's existing variables instead of its own fresh copies.
 //   5. The start of every old function is overwritten with a jump to the new one.
 
-#undef SPLICE_ENABLED
-#define SPLICE_ENABLED 1
-#include "splice.h"
+#undef HOTSPLICE_ENABLED
+#define HOTSPLICE_ENABLED 1
+#include "hotsplice.h"
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -27,42 +27,42 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "splice_base.cpp"
+#include "hotsplice_base.cpp"
 
 #ifdef _WIN32
-#include "splice_os_windows.cpp"
+#include "hotsplice_os_windows.cpp"
 #else
-#include "splice_os_posix.cpp"
+#include "hotsplice_os_posix.cpp"
 #endif
 
-#include "splice_commands.cpp"
-#include "splice_program.cpp"
+#include "hotsplice_commands.cpp"
+#include "hotsplice_program.cpp"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
-#include "splice_arm64.cpp"
+#include "hotsplice_arm64.cpp"
 #elif defined(__x86_64__) || defined(_M_X64)
-#include "splice_x64.cpp"
+#include "hotsplice_x64.cpp"
 #else
-#error "Splice supports arm64 and x64"
+#error "hotsplice supports arm64 and x64"
 #endif
 
-static void log_message(Splice_Log_Level level, const char *format, ...);
+static void log_message(Hotsplice_Log_Level level, const char *format, ...);
 
 #if defined(__APPLE__)
-#include "splice_macho.cpp"
+#include "hotsplice_macho.cpp"
 #elif defined(_WIN32)
-#include "splice_pe.cpp"
+#include "hotsplice_pe.cpp"
 #else
-#include "splice_elf.cpp"
+#include "hotsplice_elf.cpp"
 #endif
 
 #ifdef _WIN32
-#define SPLICE_THREAD_LOCAL __declspec(thread)
+#define HOTSPLICE_THREAD_LOCAL __declspec(thread)
 #else
-#define SPLICE_THREAD_LOCAL __thread
+#define HOTSPLICE_THREAD_LOCAL __thread
 #endif
 
-// A file Splice watches: a source file or a header. Changing it marks every unit that uses it.
+// A file hotsplice watches: a source file or a header. Changing it marks every unit that uses it.
 struct Watched_File
 {
     char *path;
@@ -70,10 +70,10 @@ struct Watched_File
     Array<u32> units;
 };
 
-// An event waiting to be delivered inside splice_poll(), with its own copies of the strings.
+// An event waiting to be delivered inside hotsplice_poll(), with its own copies of the strings.
 struct Queued_Event
 {
-    Splice_Event event;
+    Hotsplice_Event event;
     char *file;
     char *output;
     char *message;
@@ -86,12 +86,12 @@ struct Ready_Patch
     Array<Patch_Unit> units;
 };
 
-// Everything Splice keeps while it runs.
+// Everything hotsplice keeps while it runs.
 struct Context
 {
     bool running;
     bool quit;
-    Splice_Config config;
+    Hotsplice_Config config;
     char *executable;
     char *commands_folder; // The folder holding compile_commands.json.
     char *cache;
@@ -111,7 +111,7 @@ struct Context
     u64 last_change_ms;
     bool reload_requested;
     bool restart_requested;
-    u32 rounds; // Requested checks that have finished, so splice_reload_now() knows when to stop waiting.
+    u32 rounds; // Requested checks that have finished, so hotsplice_reload_now() knows when to stop waiting.
     bool quiet; // No events: a reload from the debugger or a crash handler must not run user code.
 
     bool has_ready;
@@ -120,7 +120,7 @@ struct Context
     bool warned_not_polled;
     u32 patch_count;
 
-    Splice_State state;
+    Hotsplice_State state;
     u32 generation;
     u32 files_building;
     u32 files_failed;
@@ -129,11 +129,11 @@ struct Context
 };
 
 static Context ctx;
-static SPLICE_THREAD_LOCAL bool on_splice_thread;
+static HOTSPLICE_THREAD_LOCAL bool on_hotsplice_thread;
 
 // --- Events ---
 
-static void event_send(Splice_Event event)
+static void event_send(Hotsplice_Event event)
 {
     event.generation = ctx.generation;
     if (!event.file)
@@ -144,13 +144,13 @@ static void event_send(Splice_Event event)
         event.message = "";
     if (!ctx.config.on_event)
     {
-        if (event.kind == SPLICE_EVENT_LOG)
-            fprintf(stderr, "[splice] %s\n", event.message);
+        if (event.kind == HOTSPLICE_EVENT_LOG)
+            fprintf(stderr, "[hotsplice] %s\n", event.message);
         return;
     }
     if (ctx.quiet)
         return;
-    if (ctx.config.mode == SPLICE_MODE_SYNCHRONIZED && on_splice_thread)
+    if (ctx.config.mode == HOTSPLICE_MODE_SYNCHRONIZED && on_hotsplice_thread)
     {
         Queued_Event queued = {event, str_copy(event.file), str_copy(event.output), str_copy(event.message)};
         os_lock(&ctx.mutex);
@@ -161,9 +161,9 @@ static void event_send(Splice_Event event)
     ctx.config.on_event(ctx.config.user, &event);
 }
 
-static void event_simple(Splice_Event_Kind kind, bool ok, const char *file, const char *output, u32 file_count)
+static void event_simple(Hotsplice_Event_Kind kind, bool ok, const char *file, const char *output, u32 file_count)
 {
-    Splice_Event event = {};
+    Hotsplice_Event event = {};
     event.kind = kind;
     event.ok = ok;
     event.file = file;
@@ -172,7 +172,7 @@ static void event_simple(Splice_Event_Kind kind, bool ok, const char *file, cons
     event_send(event);
 }
 
-static void log_message(Splice_Log_Level level, const char *format, ...)
+static void log_message(Hotsplice_Log_Level level, const char *format, ...)
 {
     char text[2048];
     va_list args;
@@ -182,8 +182,8 @@ static void log_message(Splice_Log_Level level, const char *format, ...)
     size_t length = strlen(text);
     while (length && (text[length - 1] == '\n' || text[length - 1] == '\r'))
         text[--length] = 0;
-    Splice_Event event = {};
-    event.kind = SPLICE_EVENT_LOG;
+    Hotsplice_Event event = {};
+    event.kind = HOTSPLICE_EVENT_LOG;
     event.log_level = level;
     event.message = text;
     event_send(event);
@@ -330,14 +330,14 @@ static void build_changed()
     }
     if (jobs.count)
     {
-        ctx.state = SPLICE_STATE_BUILDING;
+        ctx.state = HOTSPLICE_STATE_BUILDING;
         ctx.files_building = jobs.count;
     }
     os_unlock(&ctx.mutex);
     if (!jobs.count)
         return;
 
-    event_simple(SPLICE_EVENT_RELOAD_BEGIN, true, nullptr, nullptr, jobs.count);
+    event_simple(HOTSPLICE_EVENT_RELOAD_BEGIN, true, nullptr, nullptr, jobs.count);
     u32 limit = ctx.config.compile_jobs;
     u32 running = 0, finished = 0;
     while (finished < jobs.count)
@@ -350,7 +350,7 @@ static void build_changed()
             {
                 job->started = true;
                 running++;
-                event_simple(SPLICE_EVENT_COMPILE_BEGIN, true, unit->source, nullptr, 0);
+                event_simple(HOTSPLICE_EVENT_COMPILE_BEGIN, true, unit->source, nullptr, 0);
                 os_process_start(&job->process, job->arguments.data, ctx.commands[(u32)unit->command].folder);
             }
             if (!job->started || job->finished || !os_process_poll(&job->process))
@@ -371,7 +371,7 @@ static void build_changed()
             }
             ctx.files_building--;
             os_unlock(&ctx.mutex);
-            event_simple(SPLICE_EVENT_COMPILE_END, ok, unit->source, builder_text(&job->process.output), 0);
+            event_simple(HOTSPLICE_EVENT_COMPILE_END, ok, unit->source, builder_text(&job->process.output), 0);
             builder_free(&job->process.output);
         }
         if (finished < jobs.count)
@@ -402,14 +402,14 @@ static void build_changed()
     }
     ctx.files_failed = failed;
     if (failed)
-        ctx.state = SPLICE_STATE_FAILED;
+        ctx.state = HOTSPLICE_STATE_FAILED;
     os_unlock(&ctx.mutex);
     if (failed || !patch.units.count)
     {
         for (u32 i = 0; i < patch.units.count; i++)
             free((void *)patch.units[i].object);
         array_free(&patch.units);
-        event_simple(SPLICE_EVENT_RELOAD_END, false, nullptr, nullptr, 0);
+        event_simple(HOTSPLICE_EVENT_RELOAD_END, false, nullptr, nullptr, 0);
         return;
     }
 
@@ -420,9 +420,9 @@ static void build_changed()
     platform_link_command(&ctx.commands[(u32)link_command], patch.units.data, patch.units.count, patch.library, &link);
     os_unlock(&ctx.mutex);
     Builder output = {};
-    event_simple(SPLICE_EVENT_LINK_BEGIN, true, nullptr, nullptr, 0);
+    event_simple(HOTSPLICE_EVENT_LINK_BEGIN, true, nullptr, nullptr, 0);
     bool linked = os_run(link.data, ctx.cache, &output);
-    event_simple(SPLICE_EVENT_LINK_END, linked, nullptr, builder_text(&output), 0);
+    event_simple(HOTSPLICE_EVENT_LINK_END, linked, nullptr, builder_text(&output), 0);
     builder_free(&output);
     array_free(&link);
 
@@ -440,10 +440,10 @@ static void build_changed()
         ctx.has_ready = true;
         ctx.ready_since_ms = os_now_ms();
         ctx.warned_not_polled = false;
-        ctx.state = SPLICE_STATE_READY;
+        ctx.state = HOTSPLICE_STATE_READY;
     }
     else
-        ctx.state = SPLICE_STATE_FAILED;
+        ctx.state = HOTSPLICE_STATE_FAILED;
     os_unlock(&ctx.mutex);
     if (!linked)
     {
@@ -451,7 +451,7 @@ static void build_changed()
             free((void *)patch.units[i].object);
         array_free(&patch.units);
         free(patch.library);
-        event_simple(SPLICE_EVENT_RELOAD_END, false, nullptr, nullptr, 0);
+        event_simple(HOTSPLICE_EVENT_RELOAD_END, false, nullptr, nullptr, 0);
     }
 }
 
@@ -501,13 +501,13 @@ static void commit_patch(Image *image)
             continue;
         for (u32 e = 0; e < known->entries.count; e++)
             if (!arch_redirect(known->entries[e], found->address, &pads, &entries) && !unreachable++)
-                log_message(SPLICE_LOG_WARNING, "%s cannot be redirected: it was built without Splice's compiler flags", found->name);
+                log_message(HOTSPLICE_LOG_WARNING, "%s cannot be redirected: it was built without hotsplice's compiler flags", found->name);
         array_push(&known->entries, found->address);
     }
     if (unreachable > 1)
-        log_message(SPLICE_LOG_WARNING, "%u functions in total could not be redirected", unreachable);
+        log_message(HOTSPLICE_LOG_WARNING, "%u functions in total could not be redirected", unreachable);
     if (!os_write_code(pads.data, pads.count) || !os_write_code(entries.data, entries.count))
-        log_message(SPLICE_LOG_ERROR, "Could not write into the program's code");
+        log_message(HOTSPLICE_LOG_ERROR, "Could not write into the program's code");
     array_free(&pads);
     array_free(&entries);
 }
@@ -550,7 +550,7 @@ static bool patch_load(const Ready_Patch *patch)
         manifest_write();
     }
     else
-        log_message(SPLICE_LOG_ERROR, "Could not apply the patch: %s", builder_text(&error));
+        log_message(HOTSPLICE_LOG_ERROR, "Could not apply the patch: %s", builder_text(&error));
     builder_free(&error);
     image_free(&image);
     return ok;
@@ -571,14 +571,14 @@ static bool apply_ready()
     os_unlock(&ctx.mutex);
 
     // The build's events may still be waiting in the queue. They go out first, so events always arrive in order.
-    if (!on_splice_thread && !ctx.quiet)
+    if (!on_hotsplice_thread && !ctx.quiet)
         events_flush();
 
     Array<const char *> files = {};
     for (u32 i = 0; i < patch.units.count; i++)
         array_push(&files, (const char *)ctx.units[(u32)patch.units[i].unit].source);
-    Splice_Event event = {};
-    event.kind = SPLICE_EVENT_PATCH_BEGIN;
+    Hotsplice_Event event = {};
+    event.kind = HOTSPLICE_EVENT_PATCH_BEGIN;
     event.ok = true;
     event.files = files.data;
     event.file_count = files.count;
@@ -586,16 +586,16 @@ static bool apply_ready()
 
     os_lock(&ctx.mutex);
     bool ok = patch_load(&patch);
-    if (!ctx.has_ready && ctx.state == SPLICE_STATE_READY)
-        ctx.state = ok ? SPLICE_STATE_IDLE : SPLICE_STATE_FAILED;
+    if (!ctx.has_ready && ctx.state == HOTSPLICE_STATE_READY)
+        ctx.state = ok ? HOTSPLICE_STATE_IDLE : HOTSPLICE_STATE_FAILED;
     os_unlock(&ctx.mutex);
 
-    event.kind = SPLICE_EVENT_PATCH_END;
+    event.kind = HOTSPLICE_EVENT_PATCH_END;
     event.ok = ok;
     event_send(event);
-    event_simple(SPLICE_EVENT_RELOAD_END, ok, nullptr, nullptr, 0);
+    event_simple(HOTSPLICE_EVENT_RELOAD_END, ok, nullptr, nullptr, 0);
     if (ok)
-        log_message(SPLICE_LOG_INFO, "Reloaded %u file%s", files.count, files.count == 1 ? "" : "s");
+        log_message(HOTSPLICE_LOG_INFO, "Reloaded %u file%s", files.count, files.count == 1 ? "" : "s");
 
     for (u32 i = 0; i < patch.units.count; i++)
         free((void *)patch.units[i].object);
@@ -620,7 +620,7 @@ static void check_and_build(bool forced)
     if (due)
     {
         build_changed();
-        if (ctx.config.mode == SPLICE_MODE_AUTOMATIC)
+        if (ctx.config.mode == HOTSPLICE_MODE_AUTOMATIC)
             apply_ready();
     }
     os_unlock(&ctx.build_mutex);
@@ -628,15 +628,15 @@ static void check_and_build(bool forced)
 
 static void restart_now(const char *const *arguments)
 {
-    event_simple(SPLICE_EVENT_RESTART, true, nullptr, nullptr, 0);
+    event_simple(HOTSPLICE_EVENT_RESTART, true, nullptr, nullptr, 0);
     fflush(nullptr);
     os_restart(ctx.executable, arguments ? (char **)arguments : os_original_arguments());
-    log_message(SPLICE_LOG_ERROR, "Could not restart %s", ctx.executable);
+    log_message(HOTSPLICE_LOG_ERROR, "Could not restart %s", ctx.executable);
 }
 
 static void worker_main(void *)
 {
-    on_splice_thread = true;
+    on_hotsplice_thread = true;
     u64 next_scan_ms = 0;
     while (!ctx.quit)
     {
@@ -656,13 +656,13 @@ static void worker_main(void *)
                 os_unlock(&ctx.mutex);
             }
         }
-        if (ctx.restart_requested && ctx.config.mode == SPLICE_MODE_AUTOMATIC)
+        if (ctx.restart_requested && ctx.config.mode == HOTSPLICE_MODE_AUTOMATIC)
             restart_now(nullptr);
         if (ctx.has_ready && !ctx.warned_not_polled && os_now_ms() - ctx.ready_since_ms > 3000)
         {
             ctx.warned_not_polled = true;
-            fprintf(stderr, "[splice] New code has been waiting for 3 seconds. Call splice_poll() once per frame, or use "
-                            "SPLICE_MODE_AUTOMATIC.\n");
+            fprintf(stderr, "[hotsplice] New code has been waiting for 3 seconds. Call hotsplice_poll() once per frame, or use "
+                            "HOTSPLICE_MODE_AUTOMATIC.\n");
         }
         os_sleep_ms(20);
     }
@@ -681,11 +681,11 @@ static void ninja_dependency_found(const char *object, const char *dependency)
     ctx.units[unit].dependencies_known = true;
 }
 
-// Runs once at startup, in the background: a header change can only trigger a reload once Splice knows who
+// Runs once at startup, in the background: a header change can only trigger a reload once hotsplice knows who
 // includes the header. Build systems already know, so they are asked first; the compiler is the fallback.
 static void scanner_main(void *)
 {
-    on_splice_thread = true;
+    on_hotsplice_thread = true;
     char *ninja_file = str_printf("%s/build.ninja", ctx.commands_folder);
     if (os_file_exists(ninja_file))
     {
@@ -827,9 +827,9 @@ static void reuse_patches()
     platform_link_command(&ctx.commands[(u32)link_command], patch.units.data, patch.units.count, patch.library, &link);
     Builder output = {};
     if (os_run(link.data, ctx.cache, &output) && patch_load(&patch))
-        log_message(SPLICE_LOG_INFO, "Applied the previous run's changes to %u file%s", patch.units.count, patch.units.count == 1 ? "" : "s");
+        log_message(HOTSPLICE_LOG_INFO, "Applied the previous run's changes to %u file%s", patch.units.count, patch.units.count == 1 ? "" : "s");
     else if (output.count)
-        log_message(SPLICE_LOG_WARNING, "Could not reuse the previous run's patches: %s", builder_text(&output));
+        log_message(HOTSPLICE_LOG_WARNING, "Could not reuse the previous run's patches: %s", builder_text(&output));
     builder_free(&output);
     array_free(&link);
     for (u32 i = 0; i < patch.units.count; i++)
@@ -838,7 +838,7 @@ static void reuse_patches()
     free(patch.library);
 }
 
-// True for the names Splice gives the objects and patches it builds: they carry a run's number in hexadecimal
+// True for the names hotsplice gives the objects and patches it builds: they carry a run's number in hexadecimal
 // followed by a count, as in "logic.cpp.3586ff9f.2.1.o" and "patch.3586ff9f.4.so".
 static bool cache_name_is_stamped(const char *name)
 {
@@ -888,12 +888,12 @@ static void cache_clean()
 }
 
 #ifdef _WIN32
-#include "splice_crash_windows.cpp"
+#include "hotsplice_crash_windows.cpp"
 #else
-#include "splice_crash_posix.cpp"
+#include "hotsplice_crash_posix.cpp"
 #endif
 
-extern "C" bool splice_init(const Splice_Config *config)
+extern "C" bool hotsplice_init(const Hotsplice_Config *config)
 {
     if (ctx.running)
         return true;
@@ -919,7 +919,7 @@ extern "C" bool splice_init(const Splice_Config *config)
     Image image = {};
     if (!ctx.executable || !platform_read_program(&image, ctx.build_id, &error))
     {
-        log_message(SPLICE_LOG_ERROR, "Splice is off: %s", builder_text(&error));
+        log_message(HOTSPLICE_LOG_ERROR, "hotsplice is off: %s", builder_text(&error));
         builder_free(&error);
         return false;
     }
@@ -931,9 +931,9 @@ extern "C" bool splice_init(const Splice_Config *config)
 #endif
     if (!commands_path || !commands_read(commands_path, &ctx.commands, &error))
     {
-        log_message(SPLICE_LOG_ERROR, "Splice is off: %s",
+        log_message(HOTSPLICE_LOG_ERROR, "hotsplice is off: %s",
                     commands_path ? builder_text(&error) : "compile_commands.json not found. Set CMAKE_EXPORT_COMPILE_COMMANDS, or "
-                                                           "give its path in Splice_Config.");
+                                                           "give its path in Hotsplice_Config.");
         builder_free(&error);
         return false;
     }
@@ -943,7 +943,7 @@ extern "C" bool splice_init(const Splice_Config *config)
     elf_assign_units(&image, &ctx.commands);
 #endif
     ctx.commands_folder = path_folder(commands_path);
-    ctx.cache = ctx.config.cache_dir ? os_real_path(ctx.config.cache_dir) : str_printf("%s/.splice", ctx.commands_folder);
+    ctx.cache = ctx.config.cache_dir ? os_real_path(ctx.config.cache_dir) : str_printf("%s/.hotsplice", ctx.commands_folder);
     os_make_folders(ctx.cache);
     char *real_cache = os_real_path(ctx.cache);
     free(ctx.cache);
@@ -993,22 +993,22 @@ extern "C" bool splice_init(const Splice_Config *config)
     }
     image_free(&image);
     if (!with_command)
-        log_message(SPLICE_LOG_WARNING, "None of the program's source files appear in %s", commands_path);
+        log_message(HOTSPLICE_LOG_WARNING, "None of the program's source files appear in %s", commands_path);
     free(commands_path);
     builder_free(&error);
 
     ctx.running = true;
-    ctx.state = SPLICE_STATE_IDLE;
+    ctx.state = HOTSPLICE_STATE_IDLE;
     if (!ctx.config.no_patch_reuse)
         reuse_patches();
     cache_clean();
     os_thread_start(&ctx.worker, worker_main, nullptr);
     os_thread_start(&ctx.scanner, scanner_main, nullptr);
-    log_message(SPLICE_LOG_INFO, "Watching %u source file%s", with_command, with_command == 1 ? "" : "s");
+    log_message(HOTSPLICE_LOG_INFO, "Watching %u source file%s", with_command, with_command == 1 ? "" : "s");
     return true;
 }
 
-extern "C" void splice_shutdown(void)
+extern "C" void hotsplice_shutdown(void)
 {
     if (!ctx.running)
         return;
@@ -1017,12 +1017,12 @@ extern "C" void splice_shutdown(void)
     os_thread_join(&ctx.scanner);
     events_flush();
     ctx.running = false;
-    ctx.state = SPLICE_STATE_OFF;
+    ctx.state = HOTSPLICE_STATE_OFF;
 }
 
-extern "C" Splice_Status splice_status(void)
+extern "C" Hotsplice_Status hotsplice_status(void)
 {
-    Splice_Status status = {};
+    Hotsplice_Status status = {};
     if (!ctx.running)
         return status;
     os_lock(&ctx.mutex);
@@ -1034,17 +1034,17 @@ extern "C" Splice_Status splice_status(void)
     return status;
 }
 
-extern "C" bool splice_poll(void)
+extern "C" bool hotsplice_poll(void)
 {
     if (!ctx.running)
         return false;
     events_flush();
-    if (ctx.config.mode == SPLICE_MODE_AUTOMATIC)
+    if (ctx.config.mode == HOTSPLICE_MODE_AUTOMATIC)
         return false;
     return apply_ready();
 }
 
-extern "C" void splice_request_reload(void)
+extern "C" void hotsplice_request_reload(void)
 {
     if (!ctx.running)
         return;
@@ -1053,7 +1053,7 @@ extern "C" void splice_request_reload(void)
     os_unlock(&ctx.mutex);
 }
 
-extern "C" bool splice_reload_now(uint32_t timeout_ms)
+extern "C" bool hotsplice_reload_now(uint32_t timeout_ms)
 {
     if (!ctx.running)
         return false;
@@ -1069,22 +1069,22 @@ extern "C" bool splice_reload_now(uint32_t timeout_ms)
         os_sleep_ms(2);
     }
     events_flush();
-    if (ctx.config.mode == SPLICE_MODE_SYNCHRONIZED && ctx.has_ready)
+    if (ctx.config.mode == HOTSPLICE_MODE_SYNCHRONIZED && ctx.has_ready)
         return apply_ready();
-    return splice_status().state != SPLICE_STATE_FAILED;
+    return hotsplice_status().state != HOTSPLICE_STATE_FAILED;
 }
 
-extern "C" void splice_request_restart(void)
+extern "C" void hotsplice_request_restart(void)
 {
     ctx.restart_requested = true;
 }
 
-extern "C" bool splice_wants_restart(void)
+extern "C" bool hotsplice_wants_restart(void)
 {
     return ctx.running && ctx.restart_requested;
 }
 
-extern "C" void splice_restart(const char *const *argv)
+extern "C" void hotsplice_restart(const char *const *argv)
 {
     if (!ctx.running)
         return;
@@ -1092,7 +1092,7 @@ extern "C" void splice_restart(const char *const *argv)
     restart_now(argv);
 }
 
-extern "C" bool splice_set_optimized(const char *source_file, bool optimized)
+extern "C" bool hotsplice_set_optimized(const char *source_file, bool optimized)
 {
     if (!ctx.running)
         return false;
@@ -1116,7 +1116,7 @@ extern "C" bool splice_set_optimized(const char *source_file, bool optimized)
     return found;
 }
 
-extern "C" void splice_reoptimize_all(void)
+extern "C" void hotsplice_reoptimize_all(void)
 {
     if (!ctx.running)
         return;
@@ -1132,7 +1132,7 @@ extern "C" void splice_reoptimize_all(void)
 }
 
 // Does a whole reload on the calling thread, without events, so it works while a debugger holds the program.
-extern "C" void splice_debugger_reload(void)
+extern "C" void hotsplice_debugger_reload(void)
 {
     if (!ctx.running)
         return;

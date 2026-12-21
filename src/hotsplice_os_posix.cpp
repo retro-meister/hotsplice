@@ -1,4 +1,4 @@
-// What Splice needs from the operating system on macOS and Linux:
+// What hotsplice needs from the operating system on macOS and Linux:
 // files, time, threads, child processes, loading libraries and writing into code.
 
 #include <dirent.h>

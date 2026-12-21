@@ -92,7 +92,7 @@ static char *json_string(Json *json)
     return text.data;
 }
 
-// Skips any value: used for keys Splice does not care about.
+// Skips any value: used for keys hotsplice does not care about.
 static void json_skip_value(Json *json)
 {
     json_skip_space(json);
@@ -321,7 +321,7 @@ static void command_for_patch(const Command *command, const char *object, const 
             array_push(out, str_copy("-O0"));
 #if defined(__linux__)
         // A patch is linked as position-independent code. Giving every function and variable a section of its
-        // own lets Splice tell which variable each reference in the object is to.
+        // own lets hotsplice tell which variable each reference in the object is to.
         array_push(out, str_copy("-fPIE"));
         array_push(out, str_copy("-ffunction-sections"));
         array_push(out, str_copy("-fdata-sections"));

@@ -22,7 +22,7 @@ static const char *PLATFORM_OBJECT_SUFFIX = ".obj";
 // A patch gets the C runtime's helper functions from the program. Two of them are easy for a program not to have
 // until an edit needs them: the code behind a static variable inside a function that is initialized when first
 // reached, and atexit, which such a variable's destructor is registered with. This puts both into every program
-// that links Splice.
+// that links hotsplice.
 #ifdef _MSC_VER
 #pragma comment(linker, "/include:_Init_thread_header")
 #pragma comment(linker, "/include:atexit")
@@ -179,7 +179,7 @@ static bool pe_image_pdb(const Pe_Image *image, const u8 **guid, const char **pa
 // A PDB is a small file system. The file is cut into blocks of one size, and a directory says which blocks, in
 // which order, make up each numbered stream. Stream 1 identifies the PDB, stream 3 lists the object files that
 // went into the image, and each object file has a stream of its own with its symbols. Stream 4 holds numbered
-// records that the symbols refer to; Splice reads the ones that say how an object file was compiled.
+// records that the symbols refer to; hotsplice reads the ones that say how an object file was compiled.
 
 struct Pdb
 {
@@ -401,7 +401,7 @@ static void pdb_read_modules(const Pdb *pdb, Pe_Names *names, Array<Pdb_Module> 
     free(list);
 }
 
-// The kinds of symbol record Splice reads. A record is its length, its kind, and then fields that depend on the kind.
+// The kinds of symbol record hotsplice reads. A record is its length, its kind, and then fields that depend on the kind.
 enum
 {
     CV_END = 0x0006,
@@ -748,7 +748,7 @@ static char *platform_commands_from_pdb(Array<Command> *commands)
         return nullptr;
     *commands = pe_commands;
     pe_commands = {};
-    log_message(SPLICE_LOG_INFO, "No compile_commands.json found. Using the compile commands recorded in %s", pe_program_pdb);
+    log_message(HOTSPLICE_LOG_INFO, "No compile_commands.json found. Using the compile commands recorded in %s", pe_program_pdb);
     return str_copy(pe_program_pdb);
 }
 
@@ -922,7 +922,7 @@ static const char *coff_precompiled_object(const Coff *coff)
 
 static void pe_marker_name(char *name, size_t size, const char *object, u32 section)
 {
-    snprintf(name, size, "splice$%016llx$%u", (unsigned long long)str_hash(object, 0), section);
+    snprintf(name, size, "hotsplice$%016llx$%u", (unsigned long long)str_hash(object, 0), section);
 }
 
 // Changes a freshly compiled object so it can go into a patch: every section that will be loaded gets a marker, a
@@ -1151,7 +1151,7 @@ static void platform_link_command(const Command *command, const Patch_Unit *unit
     // The options go into a file: a patch after a header change can have more objects than fit on a command line.
     // /NOENTRY: nothing runs when the patch is loaded, so static initializers do not run a second time.
     // /FUNCTIONPADMIN: room before each function, so the next patch can redirect this one's functions.
-    // /DEBUG: the patch's own PDB tells Splice where things went, and lets a debugger step through the new code.
+    // /DEBUG: the patch's own PDB tells hotsplice where things went, and lets a debugger step through the new code.
     char *pdb = pe_with_suffix(library, ".pdb");
     Builder options = {};
     builder_printf(&options, "/NOLOGO /DLL /NOENTRY /NODEFAULTLIB /MACHINE:X64 /INCREMENTAL:NO /MANIFEST:NO /NOIMPLIB /NOEXP\r\n");
@@ -1312,7 +1312,7 @@ static bool pe_patch_read(Pe_Patch *patch, const char *library, const Patch_Unit
         for (u32 i = 0; i < object->coff.symbol_count; i += 1 + symbol.extra)
         {
             const char *name = coff_symbol(&object->coff, i, &symbol, buffer);
-            if (symbol.storage != IMAGE_SYM_CLASS_EXTERNAL || str_starts(name, "splice$"))
+            if (symbol.storage != IMAGE_SYM_CLASS_EXTERNAL || str_starts(name, "hotsplice$"))
                 continue;
             if (coff_symbol_is_common(&symbol))
             {
@@ -1496,7 +1496,7 @@ static bool pe_aim(Pe_Patch *patch, const Pe_Object *object, const IMAGE_SECTION
         return true;
     else
     {
-        builder_printf(patch->error, "The reference to %s is of a kind Splice does not handle (%u)\n", name, type);
+        builder_printf(patch->error, "The reference to %s is of a kind hotsplice does not handle (%u)\n", name, type);
         return false;
     }
     array_push(&patch->writes, write);
@@ -1576,7 +1576,7 @@ static void pe_patch_list(const Pe_Patch *patch, Image *image)
                     continue;
                 const IMAGE_SECTION_HEADER *section = &coff->sections[symbol.section - 1];
                 // A new thread-local variable has no place in any thread's block, so there is nothing to list.
-                if (coff_section_is_thread_local(section) || str_starts(name, "splice$") || name[0] == '.')
+                if (coff_section_is_thread_local(section) || str_starts(name, "hotsplice$") || name[0] == '.')
                     continue;
                 found.address = object->landed[symbol.section] + symbol.value;
                 found.kind = pe_section_kind(section->Characteristics);

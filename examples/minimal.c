@@ -1,5 +1,5 @@
 // The smallest program that reloads. Run it, change the number in message(), save, and watch the output change.
-#include "splice.h"
+#include "hotsplice.h"
 
 #include <stdio.h>
 
@@ -20,10 +20,10 @@ static int message(void)
 
 int main(void)
 {
-    splice_init(NULL);
+    hotsplice_init(NULL);
     for (;;)
     {
-        splice_poll();
+        hotsplice_poll();
         printf("frame %d: message() returns %d\n", frames++, message());
         fflush(stdout);
         sleep_ms(500);

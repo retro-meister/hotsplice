@@ -1,6 +1,6 @@
 # Builds a copy of tests/project, runs it, edits its sources while it runs and checks what it prints.
 # The Windows counterpart of run.sh: the same checks, with Ninja and MSVC.
-# Usage: python run_windows.py <splice folder> <work folder>
+# Usage: python run_windows.py <hotsplice folder> <work folder>
 import ctypes
 import os
 import re
@@ -11,7 +11,7 @@ import tempfile
 import time
 from ctypes import wintypes
 
-splice_dir = os.path.abspath(sys.argv[1])
+hotsplice_dir = os.path.abspath(sys.argv[1])
 work = os.path.abspath(sys.argv[2])
 log = os.path.join(work, "log.txt")
 build = os.path.join(work, "build")
@@ -23,7 +23,7 @@ kernel32.CreateJobObjectW.restype = wintypes.HANDLE
 
 
 # The compiler's environment. In a developer prompt it is already there; otherwise it comes from vcvarsall.bat.
-# Only the build gets it. The program runs without, so the test also covers Splice finding it on its own.
+# Only the build gets it. The program runs without, so the test also covers hotsplice finding it on its own.
 def compiler_environment():
     if shutil.which("cl"):
         return dict(os.environ)
@@ -62,7 +62,7 @@ def job_count(job):
 def start(settings={}, program=None):
     global job, log_file
     environment = dict(os.environ, **settings)
-    environment.setdefault("SPLICE_CRASH_ACTION", "leave")
+    environment.setdefault("HOTSPLICE_CRASH_ACTION", "leave")
     log_file = open(log, "wb")
     program = program or os.path.join(build, "host.exe")
     # Started suspended (0x4), so it is in the job before it can start anything itself.
@@ -149,11 +149,11 @@ def edit(file, old, new):
 
 remove_folder(work)
 os.makedirs(work)
-shutil.copytree(os.path.join(splice_dir, "tests", "project"), src)
+shutil.copytree(os.path.join(hotsplice_dir, "tests", "project"), src)
 build_environment = compiler_environment()
 # TEST_CMAKE_ARGS adds settings, for example to try other compiler or linker flags.
 configure = ["cmake", "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=" + os.environ.get("TEST_BUILD_TYPE", "Debug"),
-             "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl", "-DSPLICE_DIR=" + splice_dir.replace("\\", "/")]
+             "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl", "-DHOTSPLICE_DIR=" + hotsplice_dir.replace("\\", "/")]
 configure += os.environ.get("TEST_CMAKE_ARGS", "").split()
 if not run_build(configure, "configure.txt") or not run_build(["cmake", "--build", build], "build.txt"):
     print("FAIL: the test project did not build")
@@ -164,7 +164,7 @@ if not run_build(configure, "configure.txt") or not run_build(["cmake", "--build
 
 print("== Synchronized mode", flush=True)
 start()
-expect("the program starts with Splice on", r"^start ok=1 compute=1 other=5")
+expect("the program starts with hotsplice on", r"^start ok=1 compute=1 other=5")
 expect("values before any edit", r"tick compute=1 table=10 header=1 other=5 helper=3 method=8 extra=0 back=0")
 
 edit("logic.cpp", "return 1;", "return 2;")
@@ -255,7 +255,7 @@ print("== Automatic mode", flush=True)
 start({"TEST_AUTOMATIC": "1"})
 expect("the program starts", r"tick compute=4 ")
 edit("logic.cpp", "return 4;", "return 5;")
-expect("a change takes effect without splice_poll()", r"tick compute=5 ")
+expect("a change takes effect without hotsplice_poll()", r"tick compute=5 ")
 never("no variable lost its value", r" back=[1-9]")
 never("no thread saw a wrong result", r" thread_errors=[1-9]")
 stop()
@@ -267,7 +267,7 @@ edit("logic.cpp", "return 5;", "return 6;")
 time.sleep(2)
 never("nothing reloads until asked", r"tick compute=6 ")
 trigger(build, "reload_now")
-expect("splice_reload_now() builds and applies before it returns", r"^reload_now=1")
+expect("hotsplice_reload_now() builds and applies before it returns", r"^reload_now=1")
 expect("the change is in place", r"tick compute=6 ")
 stop()
 
@@ -275,11 +275,11 @@ stop()
 # The program is copied out of the build tree for this; it still finds its PDB by the path recorded in it.
 print("== Compile commands from the PDB", flush=True)
 run_build(["cmake", "--build", build], "build.txt")
-away = tempfile.mkdtemp(prefix="splice-test-")
+away = tempfile.mkdtemp(prefix="hotsplice-test-")
 shutil.copy(os.path.join(build, "host.exe"), away)
 folder = start(program=os.path.join(away, "host.exe"))
 expect("the commands come from the PDB", r"^log No compile_commands.json found. Using the compile commands recorded in ", 30, 0)
-expect("the program starts with Splice on", r"^start ok=1 compute=6 ", 30, 0)
+expect("the program starts with hotsplice on", r"^start ok=1 compute=6 ", 30, 0)
 edit("logic.cpp", "return 6;", "return 7;")
 expect("a changed function takes effect", r"tick compute=7 ")
 edit("shared.h", "(void) { return 2; }", "(void) { return 3; }")

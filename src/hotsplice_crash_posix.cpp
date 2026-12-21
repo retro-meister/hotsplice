@@ -12,7 +12,7 @@
 #include <unwind.h>
 #endif
 
-static Splice_Crash_Fn *crash_handler;
+static Hotsplice_Crash_Fn *crash_handler;
 static void *crash_user;
 static struct sigaction crash_previous[32];
 static bool crash_installed;
@@ -188,32 +188,32 @@ static bool crash_leave_function(ucontext_t *context)
 }
 
 // The built-in handler: describes the crash on the terminal and reads one key. With no terminal, or with the
-// environment variable SPLICE_CRASH_ACTION set (skip, disable, leave or pass), it does not ask.
-static Splice_Crash_Action crash_prompt(void *, const Splice_Crash *crash)
+// environment variable HOTSPLICE_CRASH_ACTION set (skip, disable, leave or pass), it does not ask.
+static Hotsplice_Crash_Action crash_prompt(void *, const Hotsplice_Crash *crash)
 {
     static const char *const kinds[] = {"bad memory access", "illegal instruction", "arithmetic error", "trap"};
-    fprintf(stderr, "\n[splice] Crash: %s at address %p\n", kinds[crash->kind], (void *)crash->fault_address);
+    fprintf(stderr, "\n[hotsplice] Crash: %s at address %p\n", kinds[crash->kind], (void *)crash->fault_address);
     for (u32 i = 0; i < crash->frame_count; i++)
     {
         const char *name = crash_function_name(crash->frames[i]);
-        fprintf(stderr, "[splice]   %s %s\n", i ? "called from" : "in", name ? name : "(unknown)");
+        fprintf(stderr, "[hotsplice]   %s %s\n", i ? "called from" : "in", name ? name : "(unknown)");
     }
-    const char *preset = getenv("SPLICE_CRASH_ACTION");
+    const char *preset = getenv("HOTSPLICE_CRASH_ACTION");
     int terminal = preset ? -1 : open("/dev/tty", O_RDONLY);
     if (preset || terminal < 0)
     {
         if (preset && str_eq(preset, "skip"))
-            return SPLICE_CRASH_SKIP_INSTRUCTION;
+            return HOTSPLICE_CRASH_SKIP_INSTRUCTION;
         if (preset && str_eq(preset, "disable"))
-            return SPLICE_CRASH_DISABLE_INSTRUCTION;
+            return HOTSPLICE_CRASH_DISABLE_INSTRUCTION;
         if (preset && str_eq(preset, "leave"))
-            return SPLICE_CRASH_LEAVE_FUNCTION;
-        return SPLICE_CRASH_PASS;
+            return HOTSPLICE_CRASH_LEAVE_FUNCTION;
+        return HOTSPLICE_CRASH_PASS;
     }
-    fprintf(stderr, "[splice] You can fix the code and save now; it will be reloaded. Then choose:\n"
-                    "[splice]   l  leave the function    s  skip the instruction    d  disable the instruction    c  crash\n"
-                    "[splice] > ");
-    Splice_Crash_Action action = SPLICE_CRASH_PASS;
+    fprintf(stderr, "[hotsplice] You can fix the code and save now; it will be reloaded. Then choose:\n"
+                    "[hotsplice]   l  leave the function    s  skip the instruction    d  disable the instruction    c  crash\n"
+                    "[hotsplice] > ");
+    Hotsplice_Crash_Action action = HOTSPLICE_CRASH_PASS;
     for (;;)
     {
         // Keep applying reloads while waiting, without running the user's event code on a crashed thread.
@@ -227,11 +227,11 @@ static Splice_Crash_Action crash_prompt(void *, const Splice_Crash *crash)
         if (read(terminal, &key, 1) != 1)
             break;
         if (key == 'l')
-            action = SPLICE_CRASH_LEAVE_FUNCTION;
+            action = HOTSPLICE_CRASH_LEAVE_FUNCTION;
         else if (key == 's')
-            action = SPLICE_CRASH_SKIP_INSTRUCTION;
+            action = HOTSPLICE_CRASH_SKIP_INSTRUCTION;
         else if (key == 'd')
-            action = SPLICE_CRASH_DISABLE_INSTRUCTION;
+            action = HOTSPLICE_CRASH_DISABLE_INSTRUCTION;
         else if (key != 'c')
             continue;
         break;
@@ -245,11 +245,11 @@ static void crash_signal(int signal_number, siginfo_t *info, void *raw_context)
     ucontext_t *context = (ucontext_t *)raw_context;
     Crash_Registers registers = crash_registers(context);
 
-    Splice_Crash crash = {};
-    crash.kind = signal_number == SIGILL   ? SPLICE_CRASH_ILLEGAL_INSTRUCTION
-                 : signal_number == SIGFPE ? SPLICE_CRASH_ARITHMETIC
-                 : signal_number == SIGTRAP ? SPLICE_CRASH_TRAP
-                                            : SPLICE_CRASH_BAD_ACCESS;
+    Hotsplice_Crash crash = {};
+    crash.kind = signal_number == SIGILL   ? HOTSPLICE_CRASH_ILLEGAL_INSTRUCTION
+                 : signal_number == SIGFPE ? HOTSPLICE_CRASH_ARITHMETIC
+                 : signal_number == SIGTRAP ? HOTSPLICE_CRASH_TRAP
+                                            : HOTSPLICE_CRASH_BAD_ACCESS;
     crash.instruction = (uintptr_t)*registers.instruction;
     crash.fault_address = (uintptr_t)info->si_addr;
     uintptr_t frames[64];
@@ -283,13 +283,13 @@ static void crash_signal(int signal_number, siginfo_t *info, void *raw_context)
     crash.frame_count = frame_count;
     crash.function = crash_function_name(crash.instruction);
 
-    Splice_Crash_Action action = (crash_handler ? crash_handler : crash_prompt)(crash_user, &crash);
+    Hotsplice_Crash_Action action = (crash_handler ? crash_handler : crash_prompt)(crash_user, &crash);
     bool handled = false;
-    if (action == SPLICE_CRASH_SKIP_INSTRUCTION || action == SPLICE_CRASH_DISABLE_INSTRUCTION)
+    if (action == HOTSPLICE_CRASH_SKIP_INSTRUCTION || action == HOTSPLICE_CRASH_DISABLE_INSTRUCTION)
     {
-        bool already_past = crash.kind == SPLICE_CRASH_TRAP && ARCH_TRAP_REPORTS_NEXT_INSTRUCTION;
+        bool already_past = crash.kind == HOTSPLICE_CRASH_TRAP && ARCH_TRAP_REPORTS_NEXT_INSTRUCTION;
         u32 length = already_past ? 0 : arch_instruction_length((const u8 *)crash.instruction);
-        if (action == SPLICE_CRASH_DISABLE_INSTRUCTION && length && length <= 16)
+        if (action == HOTSPLICE_CRASH_DISABLE_INSTRUCTION && length && length <= 16)
         {
             Code_Write write = {crash.instruction, length, {}};
             arch_fill_no_ops(write.bytes, length);
@@ -301,18 +301,18 @@ static void crash_signal(int signal_number, siginfo_t *info, void *raw_context)
             handled = true;
         }
     }
-    else if (action == SPLICE_CRASH_LEAVE_FUNCTION)
+    else if (action == HOTSPLICE_CRASH_LEAVE_FUNCTION)
         handled = crash_leave_function(context);
     if (handled)
         return;
 
     // Not handled: hand the signal back to whoever had it before and let the fault happen again.
     sigaction(signal_number, &crash_previous[signal_number], nullptr);
-    if (crash.kind == SPLICE_CRASH_TRAP && ARCH_TRAP_REPORTS_NEXT_INSTRUCTION)
+    if (crash.kind == HOTSPLICE_CRASH_TRAP && ARCH_TRAP_REPORTS_NEXT_INSTRUCTION)
         raise(signal_number);
 }
 
-extern "C" bool splice_install_crash_handler(Splice_Crash_Fn *handler, void *user)
+extern "C" bool hotsplice_install_crash_handler(Hotsplice_Crash_Fn *handler, void *user)
 {
     crash_handler = handler;
     crash_user = user;

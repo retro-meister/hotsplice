@@ -1,4 +1,4 @@
-// What Splice knows about the running program: its source files (units) and every function and variable in it.
+// What hotsplice knows about the running program: its source files (units) and every function and variable in it.
 // The same table also records what patches add, so a later patch finds the variables an earlier one introduced.
 
 enum Symbol_Kind : u8

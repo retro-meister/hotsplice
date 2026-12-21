@@ -1,6 +1,6 @@
 // The program the tests reload. It prints one line of values every tick and reacts to trigger files in its folder.
 #include "shared.h"
-#include "splice.h"
+#include "hotsplice.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,9 +23,9 @@
 static const char *const event_names[] = {"LOG",        "RELOAD_BEGIN", "COMPILE_BEGIN", "COMPILE_END", "LINK_BEGIN",
                                           "LINK_END",   "PATCH_BEGIN",  "PATCH_END",     "RELOAD_END",  "RESTART"};
 
-static void on_event(void *, const Splice_Event *event)
+static void on_event(void *, const Hotsplice_Event *event)
 {
-    if (event->kind == SPLICE_EVENT_LOG)
+    if (event->kind == HOTSPLICE_EVENT_LOG)
         printf("log %s\n", event->message);
     else
         printf("event %s ok=%d files=%u %s\n", event_names[event->kind], event->ok, event->file_count, event->output);
@@ -69,13 +69,13 @@ static bool triggered(const char *name)
 
 int main()
 {
-    Splice_Config config = {};
+    Hotsplice_Config config = {};
     config.on_event = on_event;
     bool automatic = getenv("TEST_AUTOMATIC") != nullptr;
-    config.mode = automatic ? SPLICE_MODE_AUTOMATIC : SPLICE_MODE_SYNCHRONIZED;
+    config.mode = automatic ? HOTSPLICE_MODE_AUTOMATIC : HOTSPLICE_MODE_SYNCHRONIZED;
     config.no_file_watching = getenv("TEST_MANUAL") != nullptr;
-    bool ok = splice_init(&config);
-    splice_install_crash_handler(nullptr, nullptr);
+    bool ok = hotsplice_init(&config);
+    hotsplice_install_crash_handler(nullptr, nullptr);
     printf("start ok=%d compute=%d other=%d\n", ok, logic_compute(), other_value());
     fflush(stdout);
 
@@ -88,19 +88,19 @@ int main()
     for (int tick = 0; tick < 3000 && !triggered("stop"); tick++)
     {
         if (!automatic)
-            splice_poll();
-        if (splice_wants_restart())
-            splice_restart(nullptr);
+            hotsplice_poll();
+        if (hotsplice_wants_restart())
+            hotsplice_restart(nullptr);
         if (triggered("restart"))
-            splice_request_restart();
+            hotsplice_request_restart();
         if (triggered("deoptimize"))
-            printf("deoptimize found=%d\n", splice_set_optimized(TEST_SOURCE_DIR "/logic.cpp", false));
+            printf("deoptimize found=%d\n", hotsplice_set_optimized(TEST_SOURCE_DIR "/logic.cpp", false));
         if (triggered("reoptimize"))
-            splice_reoptimize_all();
+            hotsplice_reoptimize_all();
         if (triggered("debugger"))
-            splice_debugger_reload();
+            hotsplice_debugger_reload();
         if (triggered("reload_now"))
-            printf("reload_now=%d\n", splice_reload_now(30000));
+            printf("reload_now=%d\n", hotsplice_reload_now(30000));
         if (triggered("crash"))
         {
             logic_crash(nullptr);
@@ -122,14 +122,14 @@ int main()
         printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u spin=%d spins=%ld "
                "thread_errors=%d rich=%d\n",
                compute, logic_table(), logic_header(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
-               splice_status().generation, logic_spin(0), spins.load(), thread_errors.load(), rich);
+               hotsplice_status().generation, logic_spin(0), spins.load(), thread_errors.load(), rich);
         fflush(stdout);
         sleep_ms(50);
     }
     threads_stop = true;
     for (std::thread &thread : threads)
         thread.join();
-    splice_shutdown();
+    hotsplice_shutdown();
     printf("end\n");
     return 0;
 }

@@ -1,7 +1,7 @@
 // Linux: reading symbols from ELF files, linking a patch next to the program, and making a loaded patch use the
 // running program's functions and variables.
 //
-// A patch is linked as a position-independent executable at an address Splice picks, within 2 GB of the program,
+// A patch is linked as a position-independent executable at an address hotsplice picks, within 2 GB of the program,
 // and then loaded like a shared library. Everything the patch needs from outside is given a stand-in in a small
 // generated assembly file, so the linker sees no undefined symbols:
 //   - a function gets a stub that jumps to the real function, wherever it is;
@@ -69,7 +69,7 @@ static const char *elf_section_name(const Elf *elf, u32 section)
 
 // Every section of a patch object that holds references gets a symbol with this prefix at its start. After
 // linking, the symbol says where the section ended up. See platform_prepare_object().
-static const char *const ELF_MARKER_PREFIX = "splice.at.";
+static const char *const ELF_MARKER_PREFIX = "hotsplice.at.";
 
 // The marker's name for one section of one object file. The path keeps names from different objects apart.
 static char *elf_marker_name(const char *object_path, u32 section)
@@ -359,7 +359,7 @@ static void elf_assign_units(Image *image, Array<Command> *commands)
 //   - Its start-up code is switched off, so loading the patch does not construct the file's globals a second time.
 //     The linker recognises that code by its section names, so those are changed.
 //   - Every section that holds references to other things gets a marker symbol at its start, so that after linking
-//     Splice knows exactly where each reference is. Compilers put some references in places no named symbol covers.
+//     hotsplice knows exactly where each reference is. Compilers put some references in places no named symbol covers.
 static bool platform_prepare_object(const char *path, Builder *error)
 {
     Elf object;
@@ -565,14 +565,14 @@ static void platform_link_command(const Command *command, const Patch_Unit *unit
                     kind = ELF_EXTERNAL_DATA;
                 if (kind == ELF_EXTERNAL_FUNCTION)
                     builder_printf(&stubs,
-                                   "    .section splice_stubs,\"ax\",@progbits\n    .p2align 4\n    .hidden \"%s\"\n    .globl \"%s\"\n    .type \"%s\", @function\n\"%s\":\n"
+                                   "    .section hotsplice_stubs,\"ax\",@progbits\n    .p2align 4\n    .hidden \"%s\"\n    .globl \"%s\"\n    .type \"%s\", @function\n\"%s\":\n"
                                    "    jmp *0f(%%rip)\n0:  .quad 0x%llx\n",
                                    name, name, name, name, (unsigned long long)address);
                 else if (kind != ELF_EXTERNAL_MISSING)
                     builder_printf(&stubs,
                                    "    .section %s\n    .p2align 3\n    .hidden \"%s\"\n    .globl \"%s\"\n    .type \"%s\", %s\n\"%s\":\n"
                                    "    .zero 8\n",
-                                   kind == ELF_EXTERNAL_THREAD_LOCAL ? ".tbss.splice,\"awT\",@nobits" : "splice_data,\"aw\",@nobits", name, name,
+                                   kind == ELF_EXTERNAL_THREAD_LOCAL ? ".tbss.hotsplice,\"awT\",@nobits" : "hotsplice_data,\"aw\",@nobits", name, name,
                                    name, kind == ELF_EXTERNAL_THREAD_LOCAL ? "@tls_object" : "@object", name);
                 // Anything still missing is left for the linker to report by name.
             }
@@ -854,7 +854,7 @@ static bool platform_apply_patch(const char *library, const Patch_Unit *units, u
         if (!elf_symbol_is_usable(&loaded, symbol) || ELF64_ST_TYPE(symbol->st_info) == STT_TLS)
             continue;
         // The stand-ins for the program's own functions and variables are not things the patch defines.
-        if (str_starts(elf_section_name(&loaded, symbol->st_shndx), "splice_"))
+        if (str_starts(elf_section_name(&loaded, symbol->st_shndx), "hotsplice_"))
             continue;
         bool global = !elf_symbol_is_file_local(&loaded, symbol);
         i32 group = groups.group_of[i];

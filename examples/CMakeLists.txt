@@ -1,2 +1,2 @@
-add_executable(splice_example minimal.c)
-splice_enable(splice_example)
+add_executable(hotsplice_example minimal.c)
+hotsplice_enable(hotsplice_example)

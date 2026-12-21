@@ -237,7 +237,7 @@ static bool platform_read_program(Image *image, char *build_id, Builder *error)
 
 // Changes a freshly compiled object so it can become a patch:
 //  - Every symbol it needs from elsewhere becomes optional. The loader then accepts the patch even though the
-//    program does not export those symbols, and Splice fills them in itself afterwards.
+//    program does not export those symbols, and hotsplice fills them in itself afterwards.
 //  - Its start-up code is switched off, so loading the patch does not construct the file's globals a second time.
 //  - The compiler's hints for the linker are removed. With them the linker rewrites address computations into
 //    shorter forms that could not be re-aimed at the program's variables afterwards.

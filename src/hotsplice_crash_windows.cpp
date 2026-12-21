@@ -2,16 +2,16 @@
 // the instruction, switch it off, return from the function, or let the crash happen. Reloads keep working
 // meanwhile, so the usual use is: crash, fix the code, save, then leave the function and carry on.
 
-static Splice_Crash_Fn *crash_handler;
+static Hotsplice_Crash_Fn *crash_handler;
 static void *crash_user;
 static void *crash_installed;
-static SPLICE_THREAD_LOCAL bool crash_being_handled;
+static HOTSPLICE_THREAD_LOCAL bool crash_being_handled;
 
 // The name of the function containing an address, or nullptr. Walks the whole table; crashes are rare.
 static const char *crash_function_name(u64 address)
 {
     // Windows knows where every function that has a stack frame starts. Then only a symbol at that exact place is
-    // the right one; the nearest symbol below could be a neighbour Splice does know, in code it has no names for.
+    // the right one; the nearest symbol below could be a neighbour hotsplice does know, in code it has no names for.
     DWORD64 image_base = 0;
     RUNTIME_FUNCTION *function = RtlLookupFunctionEntry(address, &image_base, nullptr);
     u64 start = function ? image_base + function->BeginAddress : 0;
@@ -79,35 +79,35 @@ static bool crash_unwind(CONTEXT *context)
 }
 
 // The built-in handler: describes the crash on the console and reads one key. Without a console, or with the
-// environment variable SPLICE_CRASH_ACTION set (skip, disable, leave or pass), it does not ask.
-static Splice_Crash_Action crash_prompt(void *, const Splice_Crash *crash)
+// environment variable HOTSPLICE_CRASH_ACTION set (skip, disable, leave or pass), it does not ask.
+static Hotsplice_Crash_Action crash_prompt(void *, const Hotsplice_Crash *crash)
 {
     static const char *const kinds[] = {"bad memory access", "illegal instruction", "arithmetic error", "trap"};
-    fprintf(stderr, "\n[splice] Crash: %s at address %p\n", kinds[crash->kind], (void *)crash->fault_address);
+    fprintf(stderr, "\n[hotsplice] Crash: %s at address %p\n", kinds[crash->kind], (void *)crash->fault_address);
     for (u32 i = 0; i < crash->frame_count; i++)
     {
-        fprintf(stderr, "[splice]   %s ", i ? "called from" : "in");
+        fprintf(stderr, "[hotsplice]   %s ", i ? "called from" : "in");
         crash_print_name(crash_function_name(crash->frames[i]));
         fprintf(stderr, "\n");
     }
-    const char *preset = getenv("SPLICE_CRASH_ACTION");
+    const char *preset = getenv("HOTSPLICE_CRASH_ACTION");
     HANDLE console = preset ? INVALID_HANDLE_VALUE
                             : CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                           OPEN_EXISTING, 0, nullptr);
     if (preset || console == INVALID_HANDLE_VALUE)
     {
         if (preset && str_eq(preset, "skip"))
-            return SPLICE_CRASH_SKIP_INSTRUCTION;
+            return HOTSPLICE_CRASH_SKIP_INSTRUCTION;
         if (preset && str_eq(preset, "disable"))
-            return SPLICE_CRASH_DISABLE_INSTRUCTION;
+            return HOTSPLICE_CRASH_DISABLE_INSTRUCTION;
         if (preset && str_eq(preset, "leave"))
-            return SPLICE_CRASH_LEAVE_FUNCTION;
-        return SPLICE_CRASH_PASS;
+            return HOTSPLICE_CRASH_LEAVE_FUNCTION;
+        return HOTSPLICE_CRASH_PASS;
     }
-    fprintf(stderr, "[splice] You can fix the code and save now; it will be reloaded. Then choose:\n"
-                    "[splice]   l  leave the function    s  skip the instruction    d  disable the instruction    c  crash\n"
-                    "[splice] > ");
-    Splice_Crash_Action action = SPLICE_CRASH_PASS;
+    fprintf(stderr, "[hotsplice] You can fix the code and save now; it will be reloaded. Then choose:\n"
+                    "[hotsplice]   l  leave the function    s  skip the instruction    d  disable the instruction    c  crash\n"
+                    "[hotsplice] > ");
+    Hotsplice_Crash_Action action = HOTSPLICE_CRASH_PASS;
     for (bool chosen = false; !chosen;)
     {
         // Keep applying reloads while waiting, without running the user's event code on a crashed thread.
@@ -125,11 +125,11 @@ static Splice_Crash_Action crash_prompt(void *, const Splice_Crash *crash)
         wchar_t key = input.Event.KeyEvent.uChar.UnicodeChar;
         chosen = true;
         if (key == L'l')
-            action = SPLICE_CRASH_LEAVE_FUNCTION;
+            action = HOTSPLICE_CRASH_LEAVE_FUNCTION;
         else if (key == L's')
-            action = SPLICE_CRASH_SKIP_INSTRUCTION;
+            action = HOTSPLICE_CRASH_SKIP_INSTRUCTION;
         else if (key == L'd')
-            action = SPLICE_CRASH_DISABLE_INSTRUCTION;
+            action = HOTSPLICE_CRASH_DISABLE_INSTRUCTION;
         else if (key != L'c')
             chosen = false;
     }
@@ -143,18 +143,18 @@ static LONG CALLBACK crash_exception(EXCEPTION_POINTERS *exception)
 {
     const EXCEPTION_RECORD *record = exception->ExceptionRecord;
     CONTEXT *context = exception->ContextRecord;
-    Splice_Crash crash = {};
+    Hotsplice_Crash crash = {};
     switch (record->ExceptionCode)
     {
     case EXCEPTION_ACCESS_VIOLATION:
     case EXCEPTION_IN_PAGE_ERROR:
     case EXCEPTION_DATATYPE_MISALIGNMENT:
     case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
-        crash.kind = SPLICE_CRASH_BAD_ACCESS;
+        crash.kind = HOTSPLICE_CRASH_BAD_ACCESS;
         break;
     case EXCEPTION_ILLEGAL_INSTRUCTION:
     case EXCEPTION_PRIV_INSTRUCTION:
-        crash.kind = SPLICE_CRASH_ILLEGAL_INSTRUCTION;
+        crash.kind = HOTSPLICE_CRASH_ILLEGAL_INSTRUCTION;
         break;
     case EXCEPTION_INT_DIVIDE_BY_ZERO:
     case EXCEPTION_INT_OVERFLOW:
@@ -165,10 +165,10 @@ static LONG CALLBACK crash_exception(EXCEPTION_POINTERS *exception)
     case EXCEPTION_FLT_DENORMAL_OPERAND:
     case EXCEPTION_FLT_INEXACT_RESULT:
     case EXCEPTION_FLT_STACK_CHECK:
-        crash.kind = SPLICE_CRASH_ARITHMETIC;
+        crash.kind = HOTSPLICE_CRASH_ARITHMETIC;
         break;
     case EXCEPTION_BREAKPOINT:
-        crash.kind = SPLICE_CRASH_TRAP;
+        crash.kind = HOTSPLICE_CRASH_TRAP;
         break;
     default:
         // Not a crash: C++ exceptions, messages for a debugger and the like also pass through here. A stack
@@ -195,13 +195,13 @@ static LONG CALLBACK crash_exception(EXCEPTION_POINTERS *exception)
     crash.frame_count = frame_count;
     crash.function = crash_function_name(crash.instruction);
 
-    Splice_Crash_Action action = (crash_handler ? crash_handler : crash_prompt)(crash_user, &crash);
+    Hotsplice_Crash_Action action = (crash_handler ? crash_handler : crash_prompt)(crash_user, &crash);
     bool handled = false;
-    if (action == SPLICE_CRASH_SKIP_INSTRUCTION || action == SPLICE_CRASH_DISABLE_INSTRUCTION)
+    if (action == HOTSPLICE_CRASH_SKIP_INSTRUCTION || action == HOTSPLICE_CRASH_DISABLE_INSTRUCTION)
     {
         // Windows reports a breakpoint at the breakpoint instruction itself, so a trap is skipped like any other.
         u32 length = arch_instruction_length((const u8 *)crash.instruction);
-        if (action == SPLICE_CRASH_DISABLE_INSTRUCTION && length && length <= 16)
+        if (action == HOTSPLICE_CRASH_DISABLE_INSTRUCTION && length && length <= 16)
         {
             Code_Write write = {crash.instruction, length, {}};
             arch_fill_no_ops(write.bytes, length);
@@ -213,7 +213,7 @@ static LONG CALLBACK crash_exception(EXCEPTION_POINTERS *exception)
             handled = true;
         }
     }
-    else if (action == SPLICE_CRASH_LEAVE_FUNCTION)
+    else if (action == HOTSPLICE_CRASH_LEAVE_FUNCTION)
     {
         // Continue in the caller as if the function had returned zero, whatever type it returns.
         CONTEXT caller = *context;
@@ -229,7 +229,7 @@ static LONG CALLBACK crash_exception(EXCEPTION_POINTERS *exception)
     return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
-extern "C" bool splice_install_crash_handler(Splice_Crash_Fn *handler, void *user)
+extern "C" bool hotsplice_install_crash_handler(Hotsplice_Crash_Fn *handler, void *user)
 {
     crash_handler = handler;
     crash_user = user;

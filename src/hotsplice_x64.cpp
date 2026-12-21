@@ -57,7 +57,7 @@ static bool arch_redirect(u64 entry, u64 target, Array<Code_Write> *pads, Array<
         array_push(entries, jump);
         return true;
     }
-    // No padding: the function was built without Splice's flags. A 5-byte jump over its first instructions still
+    // No padding: the function was built without hotsplice's flags. A 5-byte jump over its first instructions still
     // works when the new version is within 2 GB.
     i64 distance = (i64)target - (i64)(entry + 5);
     if (distance >= INT32_MIN && distance <= INT32_MAX)

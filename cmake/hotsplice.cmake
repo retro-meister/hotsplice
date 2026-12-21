@@ -1,21 +1,21 @@
-# splice_enable(target...)
+# hotsplice_enable(target...)
 #
-# Makes the targets reloadable: adds the compiler and linker flags Splice needs, defines SPLICE_ENABLED=1 and links
-# the Splice library. Call it for the executable and for every static library of yours that goes into it.
+# Makes the targets reloadable: adds the compiler and linker flags hotsplice needs, defines HOTSPLICE_ENABLED=1 and links
+# the hotsplice library. Call it for the executable and for every static library of yours that goes into it.
 #
-# It does nothing in Release and MinSizeRel builds. There, splice.h turns every call into a no-op.
+# It does nothing in Release and MinSizeRel builds. There, hotsplice.h turns every call into a no-op.
 
-set(SPLICE_OFF_CONFIGS "Release;MinSizeRel" CACHE STRING "Build configurations in which Splice is switched off")
+set(HOTSPLICE_OFF_CONFIGS "Release;MinSizeRel" CACHE STRING "Build configurations in which hotsplice is switched off")
 
-function(splice_enable)
-    set(on "$<NOT:$<IN_LIST:$<CONFIG>,${SPLICE_OFF_CONFIGS}>>")
+function(hotsplice_enable)
+    set(on "$<NOT:$<IN_LIST:$<CONFIG>,${HOTSPLICE_OFF_CONFIGS}>>")
     foreach(target ${ARGN})
-        get_target_property(splice_include splice INTERFACE_INCLUDE_DIRECTORIES)
-        target_include_directories(${target} PRIVATE ${splice_include})
-        target_compile_definitions(${target} PRIVATE "$<${on}:SPLICE_ENABLED=1>")
+        get_target_property(hotsplice_include hotsplice INTERFACE_INCLUDE_DIRECTORIES)
+        target_include_directories(${target} PRIVATE ${hotsplice_include})
+        target_compile_definitions(${target} PRIVATE "$<${on}:HOTSPLICE_ENABLED=1>")
         get_target_property(type ${target} TYPE)
         if(NOT type STREQUAL "STATIC_LIBRARY" AND NOT type STREQUAL "OBJECT_LIBRARY")
-            target_link_libraries(${target} PRIVATE "$<${on}:splice>")
+            target_link_libraries(${target} PRIVATE "$<${on}:hotsplice>")
         endif()
 
         if(MSVC)

@@ -1,4 +1,4 @@
-// What Splice needs from the operating system on Windows:
+// What hotsplice needs from the operating system on Windows:
 // files, time, threads, child processes, loading libraries and writing into code.
 //
 // Paths are UTF-8 on the way in and out, with either kind of slash on the way in and forward slashes on the way out.
@@ -53,7 +53,7 @@ static char *os_error_text(DWORD code)
 }
 
 // Milliseconds that never go backwards. They count from a date rather than from when Windows started, because
-// Splice also names its files after the time a run began, and two runs must not come out the same.
+// hotsplice also names its files after the time a run began, and two runs must not come out the same.
 static u64 os_now_ms()
 {
     static u64 offset;
@@ -433,7 +433,7 @@ static bool os_process_poll(Os_Process *process)
     process->exit_code = (int)code;
     process->running = false;
     if (code != 0 && os_tool_environment_missing)
-        builder_add(&process->output, "[splice] The compiler's environment (INCLUDE, LIB, PATH) is not set and could not be found. "
+        builder_add(&process->output, "[hotsplice] The compiler's environment (INCLUDE, LIB, PATH) is not set and could not be found. "
                                       "Start the program from a developer command prompt.\n");
     return true;
 }
@@ -562,7 +562,7 @@ static void os_restart(const char *executable, char **arguments)
     wchar_t *wide_executable = os_wide_path(executable);
     wchar_t self[32];
     swprintf(self, 32, L"%lu", (unsigned long)GetCurrentProcessId());
-    SetEnvironmentVariableW(L"SPLICE_RESTARTED_BY", self);
+    SetEnvironmentVariableW(L"HOTSPLICE_RESTARTED_BY", self);
 
     // The new process inherits this one's standard output, so a log file keeps being written.
     STARTUPINFOW startup = {};
@@ -574,7 +574,7 @@ static void os_restart(const char *executable, char **arguments)
     builder_free(&line);
     if (!started)
     {
-        SetEnvironmentVariableW(L"SPLICE_RESTARTED_BY", nullptr);
+        SetEnvironmentVariableW(L"HOTSPLICE_RESTARTED_BY", nullptr);
         return;
     }
     // Like the exec() this stands in for, nothing of the old process runs any more: no destructors, no exit handlers.
@@ -585,10 +585,10 @@ static void os_restart(const char *executable, char **arguments)
 static void os_wait_for_restarter()
 {
     wchar_t value[32];
-    DWORD length = GetEnvironmentVariableW(L"SPLICE_RESTARTED_BY", value, 32);
+    DWORD length = GetEnvironmentVariableW(L"HOTSPLICE_RESTARTED_BY", value, 32);
     if (!length || length >= 32)
         return;
-    SetEnvironmentVariableW(L"SPLICE_RESTARTED_BY", nullptr);
+    SetEnvironmentVariableW(L"HOTSPLICE_RESTARTED_BY", nullptr);
     HANDLE restarter = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)wcstoul(value, nullptr, 10));
     if (!restarter)
         return;

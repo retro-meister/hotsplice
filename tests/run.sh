@@ -1,20 +1,20 @@
 #!/bin/bash
 # Builds a copy of tests/project, runs it, edits its sources while it runs and checks what it prints.
-# Usage: run.sh <splice folder> <work folder>
+# Usage: run.sh <hotsplice folder> <work folder>
 set -u
-splice_dir=$1
+hotsplice_dir=$1
 work=$2
 log=$work/log.txt
 failures=0
 # The crash check must not wait for someone to answer on the terminal.
-export SPLICE_CRASH_ACTION=${SPLICE_CRASH_ACTION:-leave}
+export HOTSPLICE_CRASH_ACTION=${HOTSPLICE_CRASH_ACTION:-leave}
 
 rm -rf "$work"
 mkdir -p "$work"
-cp -R "$splice_dir/tests/project" "$work/project"
+cp -R "$hotsplice_dir/tests/project" "$work/project"
 src=$work/project
 # TEST_CMAKE_ARGS adds settings, for example to try other compiler or linker flags.
-cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=${TEST_BUILD_TYPE:-Debug} -DSPLICE_DIR="$splice_dir" ${TEST_CMAKE_ARGS:-} > "$work/configure.txt" 2>&1 &&
+cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=${TEST_BUILD_TYPE:-Debug} -DHOTSPLICE_DIR="$hotsplice_dir" ${TEST_CMAKE_ARGS:-} > "$work/configure.txt" 2>&1 &&
     cmake --build "$work/build" > "$work/build.txt" 2>&1 || { echo "FAIL: the test project did not build"; tail -20 "$work/build.txt"; exit 1; }
 
 # Starts the program in the build folder; extra arguments are environment settings.
@@ -76,7 +76,7 @@ PY
 
 echo "== Synchronized mode"
 start
-expect "the program starts with Splice on" "^start ok=1 compute=1 other=5"
+expect "the program starts with hotsplice on" "^start ok=1 compute=1 other=5"
 expect "values before any edit" "tick compute=1 table=10 header=1 other=5 helper=3 method=8 extra=0 back=0"
 
 edit logic.cpp "return 1;" "return 2;"
@@ -164,7 +164,7 @@ echo "== Automatic mode"
 start TEST_AUTOMATIC=1
 expect "the program starts" "tick compute=4 "
 edit logic.cpp "return 4;" "return 5;"
-expect "a change takes effect without splice_poll()" "tick compute=5 "
+expect "a change takes effect without hotsplice_poll()" "tick compute=5 "
 never "no variable lost its value" " back=[1-9]"
 never "no thread saw a wrong result" " thread_errors=[1-9]"
 stop
@@ -176,7 +176,7 @@ edit logic.cpp "return 5;" "return 6;"
 sleep 2
 never "nothing reloads until asked" "tick compute=6 "
 touch "$work/build/reload_now"
-expect "splice_reload_now() builds and applies before it returns" "^reload_now=1"
+expect "hotsplice_reload_now() builds and applies before it returns" "^reload_now=1"
 expect "the change is in place" "tick compute=6 "
 stop
 

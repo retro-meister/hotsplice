@@ -1,6 +1,6 @@
-# Splice
+# hotsplice
 
-Splice reloads changed C and C++ functions in a running program. You save a source file, Splice recompiles it in
+hotsplice reloads changed C and C++ functions in a running program. You save a source file, hotsplice recompiles it in
 the background, and the running program switches to the new code. Globals and statics keep their values. Your code
 needs no restructuring: no plugin interface and no split into a shared library.
 
@@ -15,48 +15,48 @@ It is free and open source (MIT), and it is a library you link into your own pro
 ## Quick start (CMake)
 
 ```cmake
-add_subdirectory(splice)
+add_subdirectory(hotsplice)
 add_executable(game main.c)
-splice_enable(game)      # also name every static library of yours that goes into the program
+hotsplice_enable(game)      # also name every static library of yours that goes into the program
 ```
 
 ```c
-#include "splice.h"
+#include "hotsplice.h"
 
 int main(void)
 {
-    splice_init(NULL);
+    hotsplice_init(NULL);
     for (;;)
     {
-        splice_poll();   // new code is swapped in here, once per frame
+        hotsplice_poll();   // new code is swapped in here, once per frame
         update_and_draw();
     }
 }
 ```
 
-Build, run, edit a function, save. `splice_enable` adds the compiler flags Splice needs and defines
-`SPLICE_ENABLED=1`. In Release and MinSizeRel builds it does nothing, and `splice.h` turns every call into an
+Build, run, edit a function, save. `hotsplice_enable` adds the compiler flags hotsplice needs and defines
+`HOTSPLICE_ENABLED=1`. In Release and MinSizeRel builds it does nothing, and `hotsplice.h` turns every call into an
 inline no-op, so the calls can stay in shipping code.
 
-Splice finds what to recompile from `compile_commands.json`, so set `CMAKE_EXPORT_COMPILE_COMMANDS` to `ON`.
+hotsplice finds what to recompile from `compile_commands.json`, so set `CMAKE_EXPORT_COMPILE_COMMANDS` to `ON`.
 
 ## Without CMake
 
-Compile `src/splice.cpp` (it includes the other files) as C++17 with `-fno-exceptions -fno-rtti`, and link it into
+Compile `src/hotsplice.cpp` (it includes the other files) as C++17 with `-fno-exceptions -fno-rtti`, and link it into
 your program. It does not use the C++ standard library, so a C program can link it with a C compiler. Then build
 your own code with:
 
 | | Flags |
 |---|---|
-| gcc and clang, everywhere | `-DSPLICE_ENABLED=1 -g -fno-omit-frame-pointer` |
+| gcc and clang, everywhere | `-DHOTSPLICE_ENABLED=1 -g -fno-omit-frame-pointer` |
 | gcc and clang, arm64 | `-fpatchable-function-entry=5,4` |
 | gcc and clang, x64 | `-fpatchable-function-entry=18,16 -falign-functions=16` |
-| MSVC, compiling | `/DSPLICE_ENABLED=1 /Zi /Gy` (`/Z7` works too) |
+| MSVC, compiling | `/DHOTSPLICE_ENABLED=1 /Zi /Gy` (`/Z7` works too) |
 | MSVC, linking | `/DEBUG /FUNCTIONPADMIN:16 /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO` |
 
 On macOS and Linux a `compile_commands.json` must exist in the executable's folder or one above it. Pass its path
-in `Splice_Config.compile_commands` if it is somewhere else. On Windows it is optional: MSVC records every compile
-command in the PDB, and Splice reads them from there when it finds no `compile_commands.json`.
+in `Hotsplice_Config.compile_commands` if it is somewhere else. On Windows it is optional: MSVC records every compile
+command in the PDB, and hotsplice reads them from there when it finds no `compile_commands.json`.
 
 ## What a reload does
 
@@ -107,28 +107,28 @@ are still the old size and have no such field. Reading it gives garbage. You hav
 
 ### 1. Rebuild the objects around the reload
 
-Splice tells you when the swap happens. Just before it, `PATCH_BEGIN` is sent: the old code is still running, so
+hotsplice tells you when the swap happens. Just before it, `PATCH_BEGIN` is sent: the old code is still running, so
 this is the moment to free the objects, or to save what you need from them in a form that does not depend on the
 struct. Just after it, `PATCH_END` is sent: the new code is running, so this is the moment to create them again.
 
 ```c
-static void on_event(void *user, const Splice_Event *event)
+static void on_event(void *user, const Hotsplice_Event *event)
 {
     Game *game = user;
-    if (event->kind == SPLICE_EVENT_PATCH_BEGIN)
+    if (event->kind == HOTSPLICE_EVENT_PATCH_BEGIN)
         particles_free(game);       // old code, old struct
-    if (event->kind == SPLICE_EVENT_PATCH_END)
+    if (event->kind == HOTSPLICE_EVENT_PATCH_END)
         particles_create(game);     // new code, new struct
 }
 
-Splice_Config config = {0};
+Hotsplice_Config config = {0};
 config.on_event = on_event;
 config.user = &game;
-splice_init(&config);
+hotsplice_init(&config);
 ```
 
 `PATCH_END` arrives even when applying the patch failed (`event->ok` is false and the old code stays), so create
-the objects again either way. In synchronized mode both events are sent on your thread, inside `splice_poll()`.
+the objects again either way. In synchronized mode both events are sent on your thread, inside `hotsplice_poll()`.
 `event->files` lists the source files in the patch if you want to react only to some.
 
 This keeps the program running and keeps all the state you did not throw away. It suits a few known systems you
@@ -137,18 +137,18 @@ iterate on a lot.
 ### 2. Hot-restart
 
 Hot-restart ends the process and starts the same executable again, with the same arguments. The new process loads
-every edit you have made as soon as it calls `splice_init()`, so everything created after that is created by the
+every edit you have made as soon as it calls `hotsplice_init()`, so everything created after that is created by the
 new code. Nothing is recompiled, so it takes about as long as starting the program.
 
 ```c
 if (key_pressed(KEY_F5))
-    splice_request_restart();
+    hotsplice_request_restart();
 
 // once per frame, at a point where it is safe to stop:
-if (splice_wants_restart())
+if (hotsplice_wants_restart())
 {
     save_settings();
-    splice_restart(NULL);   // does not return
+    hotsplice_restart(NULL);   // does not return
 }
 ```
 
@@ -157,51 +157,51 @@ of data at once, where rebuilding objects by hand is not worth it.
 
 Two things come from the executable as it was last built, and no reload or hot-restart changes them:
 
-- **`main` itself, and anything that runs before `splice_init()`.** `main` is already running when the edits are
-  loaded. Keep it tiny: call `splice_init()`, then call another function that does the real work. That function,
+- **`main` itself, and anything that runs before `hotsplice_init()`.** `main` is already running when the edits are
+  loaded. Keep it tiny: call `hotsplice_init()`, then call another function that does the real work. That function,
   its local variables and everything it calls are then the new versions.
 - **The storage of global variables.** A global that holds a struct directly, such as `static Game game;`, has its
   size fixed when the executable is linked. If the struct grows, new code writes past the end of it. After changing
   the layout of a struct that a global holds directly, do a normal build. If you want hot-restart to cover your
   main state, allocate it instead (`Game *game = calloc(1, sizeof(Game));`) in code that runs after
-  `splice_init()`.
+  `hotsplice_init()`.
 
 ## Features
 
-**Two modes.** In synchronized mode (the default) new code is applied only inside `splice_poll()`, so it never
-changes in the middle of a frame. In automatic mode Splice applies it from its own thread as soon as it is built.
+**Two modes.** In synchronized mode (the default) new code is applied only inside `hotsplice_poll()`, so it never
+changes in the middle of a frame. In automatic mode hotsplice applies it from its own thread as soon as it is built.
 
-**Events.** `Splice_Config.on_event` receives log lines and each step of a reload: compile, link, patch. Two of
+**Events.** `Hotsplice_Config.on_event` receives log lines and each step of a reload: compile, link, patch. Two of
 them matter most: `PATCH_BEGIN` is sent just before the code is swapped and `PATCH_END` just after. See
 [Changing a struct](#changing-a-struct) for what they are for.
 
-**Manual reload.** `splice_request_reload()` checks for changes now. `splice_reload_now(timeout_ms)` builds and
+**Manual reload.** `hotsplice_request_reload()` checks for changes now. `hotsplice_reload_now(timeout_ms)` builds and
 applies before it returns. Set `no_file_watching` to reload only on request.
 
 **Hot-restart.** Starts the program again with every edit already in place, without a full build. See
-[Changing a struct](#changing-a-struct). After any restart Splice also reapplies the previous run's patches, as long
+[Changing a struct](#changing-a-struct). After any restart hotsplice also reapplies the previous run's patches, as long
 as the executable has not been rebuilt since.
 
-**Hot-deoptimize.** `splice_set_optimized(file, false)` rebuilds one file without optimizations and patches it in,
-so you can debug that file in an optimized build. `splice_reoptimize_all()` puts everything back.
+**Hot-deoptimize.** `hotsplice_set_optimized(file, false)` rebuilds one file without optimizations and patches it in,
+so you can debug that file in an optimized build. `hotsplice_reoptimize_all()` puts everything back.
 
-**Crash recovery.** `splice_install_crash_handler(NULL, NULL)` catches a crash and asks on the terminal what to do:
+**Crash recovery.** `hotsplice_install_crash_handler(NULL, NULL)` catches a crash and asks on the terminal what to do:
 leave the function, skip the instruction, disable the instruction, or crash. You can fix the code and save while it
 waits; the fix is loaded before the program continues. Pass your own handler to decide in code. Set the environment
-variable `SPLICE_CRASH_ACTION` to `leave`, `skip`, `disable` or `pass` to answer without a terminal. When the program
+variable `HOTSPLICE_CRASH_ACTION` to `leave`, `skip`, `disable` or `pass` to answer without a terminal. When the program
 runs under a debugger, the debugger sees the crash first.
 
-**Reload from a debugger.** While stopped at a breakpoint, run `expr (void)splice_debugger_reload()` in lldb or
-`call (void)splice_debugger_reload()` in gdb.
+**Reload from a debugger.** While stopped at a breakpoint, run `expr (void)hotsplice_debugger_reload()` in lldb or
+`call (void)hotsplice_debugger_reload()` in gdb.
 
-**Filter.** `Splice_Config.filter` chooses which source files are watched, for example only your own code and not
+**Filter.** `Hotsplice_Config.filter` chooses which source files are watched, for example only your own code and not
 vendored libraries.
 
-The whole API is in [include/splice.h](include/splice.h).
+The whole API is in [include/hotsplice.h](include/hotsplice.h).
 
 ## How it works
 
-1. At start-up Splice reads the program's own symbol table and `compile_commands.json`, and works out which source
+1. At start-up hotsplice reads the program's own symbol table and `compile_commands.json`, and works out which source
    file every function and variable came from.
 2. A background thread watches the source files and the headers they include.
 3. A changed file is recompiled with its original command into a new object file in the cache folder.
@@ -219,8 +219,8 @@ Patches are ordinary shared libraries with debug information, so a debugger show
 
 ## Tests
 
-`tests/run.sh <splice folder> <work folder>` builds a small program, edits its sources while it runs and checks
-what it prints. On Windows the same checks are in `python tests\run_windows.py <splice folder> <work folder>`.
+`tests/run.sh <hotsplice folder> <work folder>` builds a small program, edits its sources while it runs and checks
+what it prints. On Windows the same checks are in `python tests\run_windows.py <hotsplice folder> <work folder>`.
 `ctest` runs whichever fits. `TEST_BUILD_TYPE=RelWithDebInfo` tests an optimized build.
 
 ## License

@@ -28,7 +28,7 @@ static bool arch_redirect(u64 entry, u64 target, Array<Code_Write> *pads, Array<
         array_push(entries, jump);
         return true;
     }
-    // No padding: the function was built without Splice's flags. A plain branch still works when the new version
+    // No padding: the function was built without hotsplice's flags. A plain branch still works when the new version
     // is within reach, at the cost of overwriting the first instruction.
     i64 distance = (i64)target - (i64)entry;
     if (distance >= -(1ll << 27) && distance < (1ll << 27))

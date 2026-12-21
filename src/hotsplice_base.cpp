@@ -1,5 +1,5 @@
 // Small helpers used everywhere: memory, arrays, strings and paths.
-// Splice uses no C++ standard library, so it links into plain C programs.
+// hotsplice uses no C++ standard library, so it links into plain C programs.
 
 typedef uint8_t u8;
 typedef uint16_t u16;
