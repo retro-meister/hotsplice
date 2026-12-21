@@ -457,6 +457,18 @@ static void build_changed()
 
 // --- Applying a patch ---
 
+// True for code the compiler makes up on its own: pieces it splits off a function, copies it specialises for one
+// caller, and shared helpers. Their names repeat from build to build but their contents and calling rules do not,
+// and only old code that is still running calls the old ones. So the old ones are left as they are.
+static bool symbol_is_compiler_piece(const char *name)
+{
+    static const char *const marks[] = {".cold", ".part.", ".isra.", ".constprop.", ".lto_priv.", "OUTLINED_FUNCTION_", "clang_call_terminate"};
+    for (u32 i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
+        if (strstr(name, marks[i]))
+            return true;
+    return false;
+}
+
 // Records what a loaded patch defines and sends every older version of its functions to the new ones.
 static void commit_patch(Image *image)
 {
@@ -477,6 +489,8 @@ static void commit_patch(Image *image)
         if (found->kind == SYMBOL_CONST && known->kind == SYMBOL_CONST)
             known->address = found->address;
         if (found->kind != SYMBOL_FUNCTION || known->kind != SYMBOL_FUNCTION)
+            continue;
+        if (symbol_is_compiler_piece(found->name))
             continue;
         bool seen = false;
         for (u32 e = 0; e < known->entries.count; e++)
@@ -846,7 +860,7 @@ static bool cache_name_is_stamped(const char *name)
 // still names stay: the next start needs them. Nothing else in the folder is touched.
 static void cache_clean()
 {
-    static const char *const endings[] = {".o", ".obj", ".s", ".dylib", ".so", ".dll", ".pdb", ".lib", ".exp", ".ilk"};
+    static const char *const endings[] = {".o", ".obj", ".s", ".dylib", ".so", ".dll", ".pdb", ".lib", ".exp", ".ilk", ".rsp"};
     char *session = str_printf(".%llx.", (unsigned long long)ctx.session);
     Array<char *> names = {};
     os_list_folder(ctx.cache, &names);
@@ -948,6 +962,9 @@ extern "C" bool splice_init(const Splice_Config *config)
         unit->command = -1;
         Symbol *command = symbol_find(&by_source, 0, unit->source);
         if (!command || str_eq(unit->source, own_source))
+            continue;
+        // A file the filter turns down is not watched, and its headers are not looked up.
+        if (ctx.config.filter && !ctx.config.filter(ctx.config.user, unit->source))
             continue;
         unit->command = (i32)command->address;
         // A file compiled for several targets has several commands; prefer the one that made this object.
