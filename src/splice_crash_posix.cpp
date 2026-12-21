@@ -9,6 +9,7 @@
 #include <sys/ucontext.h>
 #else
 #include <ucontext.h>
+#include <unwind.h>
 #endif
 
 static Splice_Crash_Fn *crash_handler;
@@ -82,12 +83,70 @@ static const char *crash_function_name(u64 address)
     return name;
 }
 
-// Makes the crashed thread continue as if the current function had returned zero. On macOS the system unwinder
-// restores the registers the function had saved; elsewhere the frame pointer is followed, which is right for
-// unoptimized code built with frame pointers.
+#if defined(__linux__) && defined(__x86_64__)
+// What the compiler's unwind tables say about the crashed thread's stack: the functions on it, and the state the
+// caller of the crashing function would be in had that function returned.
+struct Crash_Unwind
+{
+    u64 crash_instruction;
+    bool found;        // The walk reached the crashing function.
+    bool caller_known; // The fields below are filled in.
+    u64 caller_stack, caller_instruction;
+    u64 caller_saved[6]; // rbx, rbp, r12..r15
+    uintptr_t frames[64];
+    u32 frame_count;
+};
+
+static _Unwind_Reason_Code crash_unwind_step(struct _Unwind_Context *step, void *raw)
+{
+    Crash_Unwind *unwind = (Crash_Unwind *)raw;
+    u64 instruction = (u64)_Unwind_GetIP(step);
+    if (!unwind->found)
+    {
+        // Frames of the signal handler come first. The crashing function is the one stopped at the very
+        // instruction the signal reported.
+        if (instruction != unwind->crash_instruction)
+            return _URC_NO_REASON;
+        unwind->found = true;
+    }
+    else if (!unwind->caller_known)
+    {
+        // At each step the unwinder describes a function as it will be when the call it made returns: where it
+        // continues, its stack pointer (which the unwinder calls the frame address) and its saved registers.
+        static const int saved_registers[6] = {3, 6, 12, 13, 14, 15}; // DWARF numbers of rbx, rbp, r12..r15
+        for (int i = 0; i < 6; i++)
+            unwind->caller_saved[i] = (u64)_Unwind_GetGR(step, saved_registers[i]);
+        unwind->caller_stack = (u64)_Unwind_GetCFA(step);
+        unwind->caller_instruction = instruction;
+        unwind->caller_known = instruction != 0;
+    }
+    if (!instruction || unwind->frame_count == 64)
+        return _URC_END_OF_STACK;
+    unwind->frames[unwind->frame_count++] = (uintptr_t)instruction;
+    return _URC_NO_REASON;
+}
+
+static Crash_Unwind crash_unwind;
+#endif
+
+// Makes the crashed thread continue as if the current function had returned zero. The registers the function had
+// saved are restored from the compiler's unwind tables (the system unwinder on macOS, the C++ runtime's on Linux).
+// Failing that the frame pointer is followed, which is right for unoptimized code built with frame pointers.
 static bool crash_leave_function(ucontext_t *context)
 {
     Crash_Registers registers = crash_registers(context);
+#if defined(__linux__) && defined(__x86_64__)
+    if (crash_unwind.caller_known)
+    {
+        static const int saved_registers[6] = {REG_RBX, REG_RBP, REG_R12, REG_R13, REG_R14, REG_R15};
+        for (int i = 0; i < 6; i++)
+            context->uc_mcontext.gregs[saved_registers[i]] = (greg_t)crash_unwind.caller_saved[i];
+        *registers.stack = crash_unwind.caller_stack;
+        *registers.instruction = crash_unwind.caller_instruction;
+        *registers.result = 0;
+        return true;
+    }
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
     unw_context_t unwind_context;
     memset(&unwind_context, 0, sizeof(unwind_context));
@@ -197,6 +256,17 @@ static void crash_signal(int signal_number, siginfo_t *info, void *raw_context)
     u32 frame_count = 0;
     frames[frame_count++] = crash.instruction;
     u64 frame = *registers.frame;
+#if defined(__linux__) && defined(__x86_64__)
+    memset(&crash_unwind, 0, sizeof(crash_unwind));
+    crash_unwind.crash_instruction = crash.instruction;
+    _Unwind_Backtrace(crash_unwind_step, &crash_unwind);
+    if (crash_unwind.found)
+    {
+        frame_count = crash_unwind.frame_count;
+        memcpy(frames, crash_unwind.frames, frame_count * sizeof(frames[0]));
+        frame = 0; // The list is complete; no need to follow frame pointers.
+    }
+#endif
     while (frame && !(frame & 7) && frame_count < 64)
     {
         const u64 *record = (const u64 *)frame;

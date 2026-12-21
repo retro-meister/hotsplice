@@ -28,16 +28,18 @@ stop() {
     rm -f "$work/build/stop"
 }
 
-# Waits until a new line of output matches the pattern.
+# Waits until a new line of output matches the pattern. A fourth argument gives the line count to look from, for
+# two checks on one action where the second line could arrive before the first check returns.
 expect() {
     local what=$1 pattern=$2 seconds=${3:-30}
-    local from=$(wc -l < "$log")
+    local from=${4:-$(wc -l < "$log")}
     for _ in $(seq $((seconds * 10))); do
         if tail -n +$((from + 1)) "$log" | grep -E -q -- "$pattern"; then echo "ok:   $what"; return 0; fi
         sleep 0.1
     done
     echo "FAIL: $what (no line matching: $pattern)"
     failures=$((failures + 1))
+    cp "$log" "$work/failure-$failures.txt" # The log is cleared at the next start; keep what led to this.
     tail -5 "$log" | sed 's/^/      /'
     return 1
 }
@@ -116,9 +118,10 @@ else
     echo "FAIL: events arrive in order (got: $expect_order)"; failures=$((failures + 1))
 fi
 
+mark=$(wc -l < "$log")
 touch "$work/build/deoptimize"
-expect "hot-deoptimize rebuilds the file" "deoptimize found=1"
-expect "hot-deoptimize patches the file in" "event PATCH_END ok=1"
+expect "hot-deoptimize rebuilds the file" "deoptimize found=1" 30 $mark
+expect "hot-deoptimize patches the file in" "event PATCH_END ok=1" 30 $mark
 grep -q -- "-O0" "$log" && true
 touch "$work/build/reoptimize"
 expect "re-optimizing patches the file in" "event PATCH_END ok=1"
