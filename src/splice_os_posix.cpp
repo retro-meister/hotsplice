@@ -1,6 +1,7 @@
 // What Splice needs from the operating system on macOS and Linux:
 // files, time, threads, child processes, loading libraries and writing into code.
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -53,6 +54,23 @@ static bool os_file_exists(const char *path)
 {
     struct stat info;
     return stat(path, &info) == 0;
+}
+
+static void os_delete_file(const char *path)
+{
+    unlink(path);
+}
+
+// The names of the files in a folder, without the folder.
+static void os_list_folder(const char *path, Array<char *> *names)
+{
+    DIR *folder = opendir(path);
+    if (!folder)
+        return;
+    while (struct dirent *entry = readdir(folder))
+        if (entry->d_name[0] != '.')
+            array_push(names, str_copy(entry->d_name));
+    closedir(folder);
 }
 
 static bool os_read_file(const char *path, u8 **data, size_t *size)

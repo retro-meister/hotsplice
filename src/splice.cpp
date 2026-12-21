@@ -358,6 +358,7 @@ static void build_changed()
             job->finished = true;
             running--;
             finished++;
+            command_clean_output(&ctx.commands[(u32)unit->command], &job->process.output);
             bool ok = job->process.exit_code == 0 && platform_prepare_object(job->object, &job->process.output);
             if (ok)
                 watch_dependencies(job->unit, job->depfile, ctx.commands[(u32)unit->command].folder);
@@ -698,7 +699,7 @@ static void scanner_main(void *)
         if (command->output[0] && os_file_exists(beside))
             watch_dependencies(i, beside, command->folder);
         free(beside);
-        if (unit->dependencies_known || compiler_is_msvc_style(command))
+        if (unit->dependencies_known || (compiler_is_msvc_style(command) && !compiler_is_cl(command)))
             continue;
         char *name = path_safe_name(path_file_name(unit->source));
         char *depfile = str_printf("%s/%s.%u.scan.d", ctx.cache, name, i);
@@ -821,6 +822,55 @@ static void reuse_patches()
     free(patch.library);
 }
 
+// True for the names Splice gives the objects and patches it builds: they carry a run's number in hexadecimal
+// followed by a count, as in "logic.cpp.3586ff9f.2.1.o" and "patch.3586ff9f.4.so".
+static bool cache_name_is_stamped(const char *name)
+{
+    for (const char *dot = strchr(name, '.'); dot; dot = strchr(dot + 1, '.'))
+    {
+        const char *c = dot + 1;
+        u32 hex_digits = 0, digits = 0;
+        while ((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f'))
+            c++, hex_digits++;
+        if (hex_digits < 6 || *c != '.')
+            continue;
+        for (c++; *c >= '0' && *c <= '9'; c++)
+            digits++;
+        if (digits && *c == '.')
+            return true;
+    }
+    return false;
+}
+
+// Removes the objects and patches earlier runs of the program left in the cache folder. The objects the manifest
+// still names stay: the next start needs them. Nothing else in the folder is touched.
+static void cache_clean()
+{
+    static const char *const endings[] = {".o", ".obj", ".s", ".dylib", ".so", ".dll", ".pdb", ".lib", ".exp", ".ilk"};
+    char *session = str_printf(".%llx.", (unsigned long long)ctx.session);
+    Array<char *> names = {};
+    os_list_folder(ctx.cache, &names);
+    for (u32 i = 0; i < names.count; i++)
+    {
+        const char *name = names[i];
+        bool ours = false;
+        for (u32 e = 0; e < sizeof(endings) / sizeof(endings[0]); e++)
+            ours = ours || str_ends(name, endings[e]);
+        bool keep = !ours || !cache_name_is_stamped(name) || strstr(name, session) != nullptr;
+        for (u32 u = 0; u < ctx.units.count && !keep; u++)
+            keep = ctx.units[u].applied_object && str_eq(path_file_name(ctx.units[u].applied_object), name);
+        if (!keep)
+        {
+            char *path = path_join(ctx.cache, name);
+            os_delete_file(path);
+            free(path);
+        }
+        free(names[i]);
+    }
+    array_free(&names);
+    free(session);
+}
+
 #ifdef _WIN32
 #include "splice_crash_windows.cpp"
 #else
@@ -932,6 +982,7 @@ extern "C" bool splice_init(const Splice_Config *config)
     ctx.state = SPLICE_STATE_IDLE;
     if (!ctx.config.no_patch_reuse)
         reuse_patches();
+    cache_clean();
     os_thread_start(&ctx.worker, worker_main, nullptr);
     os_thread_start(&ctx.scanner, scanner_main, nullptr);
     log_message(SPLICE_LOG_INFO, "Watching %u source file%s", with_command, with_command == 1 ? "" : "s");
