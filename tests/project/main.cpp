@@ -1,0 +1,89 @@
+// The program the tests reload. It prints one line of values every tick and reacts to trigger files in its folder.
+#include "shared.h"
+#include "splice.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#define file_exists(path) (_access(path, 0) == 0)
+#define sleep_ms(ms) Sleep(ms)
+#else
+#include <unistd.h>
+#define file_exists(path) (access(path, F_OK) == 0)
+#define sleep_ms(ms) usleep((ms) * 1000)
+#endif
+
+static const char *const event_names[] = {"LOG",        "RELOAD_BEGIN", "COMPILE_BEGIN", "COMPILE_END", "LINK_BEGIN",
+                                          "LINK_END",   "PATCH_BEGIN",  "PATCH_END",     "RELOAD_END",  "RESTART"};
+
+static void on_event(void *, const Splice_Event *event)
+{
+    if (event->kind == SPLICE_EVENT_LOG)
+        printf("log %s\n", event->message);
+    else
+        printf("event %s ok=%d files=%u %s\n", event_names[event->kind], event->ok, event->file_count, event->output);
+    fflush(stdout);
+}
+
+// True once, the first time the trigger file is seen.
+static bool triggered(const char *name)
+{
+    if (!file_exists(name))
+        return false;
+    remove(name);
+    return true;
+}
+
+int main()
+{
+    Splice_Config config = {};
+    config.on_event = on_event;
+    bool automatic = getenv("TEST_AUTOMATIC") != nullptr;
+    config.mode = automatic ? SPLICE_MODE_AUTOMATIC : SPLICE_MODE_SYNCHRONIZED;
+    bool ok = splice_init(&config);
+    splice_install_crash_handler(nullptr, nullptr);
+    printf("start ok=%d compute=%d other=%d\n", ok, logic_compute(), other_value());
+    fflush(stdout);
+
+    Thing thing = {1};
+    int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, went_back = 0, recovered = 0;
+    for (int tick = 0; tick < 3000 && !triggered("stop"); tick++)
+    {
+        if (!automatic)
+            splice_poll();
+        if (splice_wants_restart())
+            splice_restart(nullptr);
+        if (triggered("restart"))
+            splice_request_restart();
+        if (triggered("deoptimize"))
+            printf("deoptimize found=%d\n", splice_set_optimized(TEST_SOURCE_DIR "/logic.cpp", false));
+        if (triggered("reoptimize"))
+            splice_reoptimize_all();
+        if (triggered("debugger"))
+            splice_debugger_reload();
+        if (triggered("crash"))
+        {
+            logic_crash(nullptr);
+            recovered++;
+        }
+
+        int compute = logic_compute(), calls = logic_calls(), local = logic_local(), per_thread = logic_thread_local();
+        went_back += calls < last_calls || local < last_local || shared_total < last_total || per_thread < last_thread;
+        last_calls = calls;
+        last_local = local;
+        last_total = shared_total;
+        last_thread = per_thread;
+        printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u\n", compute,
+               logic_table(), header_value(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
+               splice_status().generation);
+        fflush(stdout);
+        sleep_ms(50);
+    }
+    splice_shutdown();
+    printf("end\n");
+    return 0;
+}

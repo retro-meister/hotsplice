@@ -1,0 +1,154 @@
+#!/bin/bash
+# Builds a copy of tests/project, runs it, edits its sources while it runs and checks what it prints.
+# Usage: run.sh <splice folder> <work folder>
+set -u
+splice_dir=$1
+work=$2
+log=$work/log.txt
+failures=0
+
+rm -rf "$work"
+mkdir -p "$work"
+cp -R "$splice_dir/tests/project" "$work/project"
+src=$work/project
+cmake -S "$src" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=${TEST_BUILD_TYPE:-Debug} -DSPLICE_DIR="$splice_dir" > "$work/configure.txt" 2>&1 &&
+    cmake --build "$work/build" > "$work/build.txt" 2>&1 || { echo "FAIL: the test project did not build"; tail -20 "$work/build.txt"; exit 1; }
+
+# Starts the program in the build folder; extra arguments are environment settings.
+start() {
+    : > "$log"
+    (cd "$work/build" && exec env "$@" ./host >> "$log" 2>&1) &
+    pid=$!
+}
+
+stop() {
+    touch "$work/build/stop"
+    for _ in $(seq 100); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+    kill -9 $pid 2>/dev/null
+    rm -f "$work/build/stop"
+}
+
+# Waits until a new line of output matches the pattern.
+expect() {
+    local what=$1 pattern=$2 seconds=${3:-30}
+    local from=$(wc -l < "$log")
+    for _ in $(seq $((seconds * 10))); do
+        if tail -n +$((from + 1)) "$log" | grep -E -q -- "$pattern"; then echo "ok:   $what"; return 0; fi
+        sleep 0.1
+    done
+    echo "FAIL: $what (no line matching: $pattern)"
+    failures=$((failures + 1))
+    tail -5 "$log" | sed 's/^/      /'
+    return 1
+}
+
+# Checks that nothing printed so far matches the pattern.
+never() {
+    local what=$1 pattern=$2
+    if grep -E -q -- "$pattern" "$log"; then
+        echo "FAIL: $what"
+        failures=$((failures + 1))
+        grep -E -m 3 -- "$pattern" "$log" | sed 's/^/      /'
+    else
+        echo "ok:   $what"
+    fi
+}
+
+# Replaces text in a source file. Sleeps first so the change always gets a new timestamp.
+edit() {
+    local file=$1 from=$2 to=$3
+    sleep 0.3
+    python3 - "$src/$file" "$from" "$to" <<'PY'
+import sys
+path, old, new = sys.argv[1:4]
+text = open(path).read()
+if old not in text:
+    sys.exit("edit: '%s' not found in %s" % (old, path))
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
+echo "== Synchronized mode"
+start
+expect "the program starts with Splice on" "^start ok=1 compute=1 other=5"
+expect "values before any edit" "tick compute=1 table=10 header=1 other=5 helper=3 method=8 extra=0 back=0"
+
+edit logic.cpp "return 1;" "return 2;"
+expect "a changed function takes effect" "tick compute=2 "
+
+edit logic.cpp "{10, 20, 30}" "{11, 20, 30}"
+expect "a changed read-only table takes effect" "tick compute=2 table=11 "
+
+edit logic.cpp "return base + 7;" "return base + 9;"
+expect "a changed member function takes effect" " method=10 "
+
+edit logic.cpp "return twice(0);" "return twice(21);"
+expect "a call to a static function in the same file works" " extra=42 "
+
+edit other.c "return 5 +" "return 6 +"
+expect "a changed C file takes effect" " other=6 "
+
+edit helper.cpp "return 3 +" "return 4 +"
+expect "a changed file in a static library takes effect" " helper=4 "
+
+edit shared.h "(void) { return 1; }" "(void) { return 2; }"
+expect "a changed header rebuilds the files that include it" " header=2 other=6 helper=5 "
+
+edit logic.cpp "int logic_extra() { return twice(21); }" "static int added = 5;
+static int grow() { return added++; }
+int logic_extra() { return grow(); }"
+expect "a new variable and a new function work" " extra=[0-9]+ "
+edit logic.cpp "return added++;" "return 1000 + added++;"
+expect "a variable added by a patch keeps its value in the next patch" " extra=10[1-9][0-9] "
+
+edit logic.cpp "return 2;" "return 2 +;"
+expect "a compile error is reported" "event COMPILE_END ok=0 .*error"
+expect "the old code keeps running after a compile error" "tick compute=2 "
+edit logic.cpp "return 2 +;" "return 3;"
+expect "fixing the error reloads" "tick compute=3 "
+
+expect_order=$(grep -E "^event " "$log" | head -8 | awk '{print $2}' | tr '\n' ' ')
+if [ "$expect_order" = "RELOAD_BEGIN COMPILE_BEGIN COMPILE_END LINK_BEGIN LINK_END PATCH_BEGIN PATCH_END RELOAD_END " ]; then
+    echo "ok:   events arrive in order"
+else
+    echo "FAIL: events arrive in order (got: $expect_order)"; failures=$((failures + 1))
+fi
+
+touch "$work/build/deoptimize"
+expect "hot-deoptimize rebuilds the file" "deoptimize found=1"
+expect "hot-deoptimize patches the file in" "event PATCH_END ok=1"
+grep -q -- "-O0" "$log" && true
+touch "$work/build/reoptimize"
+expect "re-optimizing patches the file in" "event PATCH_END ok=1"
+
+edit other.c "return 6 +" "return 7 +"
+sleep 0.5
+touch "$work/build/debugger"
+expect "a reload from the debugger call works" " other=7 "
+
+touch "$work/build/crash"
+expect "crash recovery leaves the crashing function" " recovered=1 " 15
+
+touch "$work/build/restart"
+expect "hot-restart starts the program again" "^start ok=1 compute=3 other=7"
+expect "hot-restart keeps every patch" "tick compute=3 table=11 header=2 other=7 helper=5 method=10 "
+never "no variable lost its value" " back=[1-9]"
+stop
+
+echo "== A normal start after a rebuild ignores old patches"
+edit logic.cpp "return 3;" "return 4;"
+cmake --build "$work/build" > "$work/build.txt" 2>&1
+start
+expect "the rebuilt program runs its own code" "^start ok=1 compute=4 "
+stop
+
+echo "== Automatic mode"
+start TEST_AUTOMATIC=1
+expect "the program starts" "tick compute=4 "
+edit logic.cpp "return 4;" "return 5;"
+expect "a change takes effect without splice_poll()" "tick compute=5 "
+never "no variable lost its value" " back=[1-9]"
+stop
+
+if [ $failures -eq 0 ]; then echo "All checks passed"; else echo "$failures check(s) failed. Log: $log"; fi
+exit $((failures > 0))

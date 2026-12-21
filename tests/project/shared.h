@@ -1,0 +1,29 @@
+#pragma once
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int shared_total;
+int other_value(void);
+#ifdef __cplusplus
+}
+#endif
+
+static inline int header_value(void) { return 1; }
+
+#ifdef __cplusplus
+struct Thing
+{
+    int base;
+    int method() const;
+};
+
+int logic_compute();
+int logic_calls();
+int logic_table();
+int logic_local();
+int logic_extra();
+int logic_thread_local();
+int helper_value();
+void logic_crash(int *pointer);
+#endif
