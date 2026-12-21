@@ -50,6 +50,7 @@ never() {
     if grep -E -q -- "$pattern" "$log"; then
         echo "FAIL: $what"
         failures=$((failures + 1))
+        cp "$log" "$work/failure-$failures.txt"
         grep -E -m 3 -- "$pattern" "$log" | sed 's/^/      /'
     else
         echo "ok:   $what"
@@ -89,6 +90,9 @@ expect "a call to a static function in the same file works" " extra=42 "
 
 edit other.c "return 5 +" "return 6 +"
 expect "a changed C file takes effect" " other=6 "
+
+edit logic.cpp "return value + 1;" "return value + 2;"
+expect "a function changes while other threads are running it" " spin=2 spins=[1-9]"
 
 edit helper.cpp "return 3 +" "return 4 +"
 expect "a changed file in a static library takes effect" " helper=4 "
@@ -138,6 +142,7 @@ touch "$work/build/restart"
 expect "hot-restart starts the program again" "^start ok=1 compute=3 other=7"
 expect "hot-restart keeps every patch" "tick compute=3 table=11 header=2 other=7 helper=5 method=10 "
 never "no variable lost its value" " back=[1-9]"
+never "no thread saw a wrong result" " thread_errors=[1-9]"
 stop
 
 echo "== A normal start after a rebuild ignores old patches"
@@ -153,6 +158,7 @@ expect "the program starts" "tick compute=4 "
 edit logic.cpp "return 4;" "return 5;"
 expect "a change takes effect without splice_poll()" "tick compute=5 "
 never "no variable lost its value" " back=[1-9]"
+never "no thread saw a wrong result" " thread_errors=[1-9]"
 stop
 
 if [ $failures -eq 0 ]; then echo "All checks passed"; else echo "$failures check(s) failed. Log: $log"; fi

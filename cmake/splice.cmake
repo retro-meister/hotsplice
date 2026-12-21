@@ -34,7 +34,9 @@ function(splice_enable)
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
                 target_compile_options(${target} PRIVATE "$<${on}:-fpatchable-function-entry=5,4>")
             else()
-                target_compile_options(${target} PRIVATE "$<${on}:-fpatchable-function-entry=16,14>")
+                # Functions start on a 16-byte boundary so the address written before each one sits in one cache
+                # line and can be replaced in a single step.
+                target_compile_options(${target} PRIVATE "$<${on}:-fpatchable-function-entry=18,16;-falign-functions=16>")
             endif()
             target_compile_options(${target} PRIVATE "$<${on}:-g;-fno-omit-frame-pointer>")
         endif()

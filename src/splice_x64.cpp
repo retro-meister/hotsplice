@@ -1,12 +1,26 @@
 // x64 machine code: sending a function's callers to a new version, re-aiming a 32-bit relative address,
 // and measuring instructions for crash recovery.
 
-// A reloadable function has 14 unused bytes before it and starts with something at least 2 bytes long:
-//   gcc and clang:  -fpatchable-function-entry=16,14 puts 14 no-op bytes before and a 2-byte no-op at the start.
+// A reloadable function has 16 unused bytes before it and 2 bytes at its start that can be replaced:
+//   gcc and clang:  -fpatchable-function-entry=18,16 puts 16 no-op bytes before and 2 at the start.
 //   MSVC:           /FUNCTIONPADMIN:16 leaves the bytes before, and x64 functions always start with an instruction
 //                   of 2 bytes or more.
-// Redirecting writes "jump to the 8-byte address that follows" into the 14 bytes, then replaces the first 2 bytes
-// with a short jump back into them. `pads` must be written before `entries`.
+// Redirecting fills the 16 bytes, then replaces the first 2 bytes of the function with a short jump back into them:
+//
+//   entry-16:  the new version's address (8 bytes)
+//   entry-8:   jmp [entry-16]
+//   entry-2:   jmp entry-8
+//   entry:     jmp entry-2
+//
+// Other threads may be running the function meanwhile, so each write must leave something valid behind:
+//   - The bytes before the function are not reachable until the jump at the entry exists. `pads` must be written
+//     before `entries`.
+//   - The entry is one 2-byte write. Where the 2 bytes were one instruction, a thread runs the old one or the new
+//     one. gcc emits two 1-byte no-ops instead, so a thread can be between them; it then runs the second byte of
+//     the jump as an instruction. That byte is 0xfc, "clear the direction flag", which changes nothing at the
+//     start of a function, and the thread carries on into the old version. The extra hop at entry-2 exists only
+//     to make that byte come out as 0xfc.
+//   - Redirecting again changes only the 8-byte address.
 static bool x64_is_padding(const u8 *bytes, u32 count)
 {
     // No-ops come in many lengths; all of them are built from these bytes. 0xcc is the linker's filler.
@@ -20,26 +34,26 @@ static bool x64_is_padding(const u8 *bytes, u32 count)
     return true;
 }
 
+static const u8 x64_pad_jumps[8] = {0xff, 0x25, 0xf2, 0xff, 0xff, 0xff, 0xeb, 0xf8}; // jmp [rip-14]; jmp .-6
+static const u8 x64_entry_jump[2] = {0xeb, 0xfc};                                    // jmp .-2
+
 static bool arch_redirect(u64 entry, u64 target, Array<Code_Write> *pads, Array<Code_Write> *entries)
 {
     const u8 *code = (const u8 *)entry;
-    bool pad_used = code[-14] == 0xff && code[-13] == 0x25 && memcmp(code - 12, "\0\0\0\0", 4) == 0;
-    bool entry_used = code[0] == 0xeb && code[1] == 0xf0;
-    if (pad_used && entry_used)
+    if (memcmp(code - 8, x64_pad_jumps, 8) == 0 && memcmp(code, x64_entry_jump, 2) == 0)
     {
-        // Already redirected: only the address changes. As a single 8-byte write it cannot be seen half-done by a
-        // thread that is taking the jump, unless it happens to straddle two cache lines.
-        Code_Write address = {entry - 8, 8, {}};
+        Code_Write address = {entry - 16, 8, {}};
         memcpy(address.bytes, &target, 8);
         array_push(pads, address);
         return true;
     }
-    if (x64_is_padding(code - 14, 14))
+    if (x64_is_padding(code - 16, 16))
     {
-        Code_Write pad = {entry - 14, 14, {0xff, 0x25, 0, 0, 0, 0}};
-        memcpy(pad.bytes + 6, &target, 8);
+        Code_Write pad = {entry - 16, 16, {}};
+        memcpy(pad.bytes, &target, 8);
+        memcpy(pad.bytes + 8, x64_pad_jumps, 8);
         array_push(pads, pad);
-        Code_Write jump = {entry, 2, {0xeb, 0xf0}};
+        Code_Write jump = {entry, 2, {x64_entry_jump[0], x64_entry_jump[1]}};
         array_push(entries, jump);
         return true;
     }

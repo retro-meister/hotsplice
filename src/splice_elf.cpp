@@ -83,6 +83,10 @@ static bool elf_symbol_is_usable(const Elf *elf, const Elf64_Sym *symbol)
         return false;
     if (symbol->st_shndx == SHN_UNDEF || symbol->st_shndx >= elf->header->e_shnum)
         return false;
+    // Only things that are loaded into memory. This leaves out the labels compilers put on section groups, which
+    // the linker drops.
+    if (!(elf->sections[symbol->st_shndx].sh_flags & SHF_ALLOC))
+        return false;
     const char *name = elf->strings + symbol->st_name;
     return name[0] && !str_starts(name, ".L");
 }

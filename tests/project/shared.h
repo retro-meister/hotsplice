@@ -5,6 +5,7 @@ extern "C" {
 #endif
 extern int shared_total;
 int other_value(void);
+int other_seed(void *anything);
 #ifdef __cplusplus
 }
 #endif
@@ -24,6 +25,9 @@ int logic_table();
 int logic_local();
 int logic_extra();
 int logic_header();
+int logic_spin(int value);
+int logic_constructed();
+int helper_calls();
 int logic_thread_local();
 int helper_value();
 void logic_crash(int *pointer);

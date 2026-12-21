@@ -371,12 +371,20 @@ static bool os_write_code(Code_Write *writes, u32 count)
         {
             for (u32 i = start; i < end; i++)
             {
+                // An address or a jump goes in as one store, so a thread running this code sees the old bytes or
+                // the new ones and nothing in between. (Within one cache line, that is; a 2-byte write across two
+                // lines was split in two above only if it also crossed a page.)
                 if (split[i].size == 8)
                 {
-                    // One store, so other threads see the old value or the new one and nothing in between.
                     u64 value;
                     memcpy(&value, split[i].bytes, 8);
                     *(volatile u64 *)split[i].address = value;
+                }
+                else if (split[i].size == 2)
+                {
+                    u16 value;
+                    memcpy(&value, split[i].bytes, 2);
+                    *(volatile u16 *)split[i].address = value;
                 }
                 else
                     memcpy((void *)split[i].address, split[i].bytes, split[i].size);

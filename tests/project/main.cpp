@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
+#include <thread>
+
 #ifdef _WIN32
 #include <io.h>
 #include <windows.h>
@@ -29,6 +32,32 @@ static void on_event(void *, const Splice_Event *event)
     fflush(stdout);
 }
 
+static std::atomic<long> spins;
+static std::atomic<int> thread_errors;
+static std::atomic<bool> threads_stop;
+
+// Runs reloadable code without a pause between calls. A wrong result or a thread-local that jumps counts as an
+// error; a bad jump would crash the program.
+static void spin_thread()
+{
+    int last = 0;
+    while (!threads_stop)
+    {
+        for (int i = 0; i < 2000; i++)
+        {
+            int value = logic_spin(i);
+            int mine = logic_thread_local();
+            if (value != i + 1 && value != i + 2)
+                thread_errors++;
+            if (last && mine != last + 1)
+                thread_errors++;
+            last = mine;
+        }
+        spins += 2000;
+        sleep_ms(1);
+    }
+}
+
 // True once, the first time the trigger file is seen.
 static bool triggered(const char *name)
 {
@@ -49,8 +78,12 @@ int main()
     printf("start ok=%d compute=%d other=%d\n", ok, logic_compute(), other_value());
     fflush(stdout);
 
+    std::thread threads[3];
+    for (std::thread &thread : threads)
+        thread = std::thread(spin_thread);
+
     Thing thing = {1};
-    int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, went_back = 0, recovered = 0;
+    int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, last_helper = 0, went_back = 0, recovered = 0;
     for (int tick = 0; tick < 3000 && !triggered("stop"); tick++)
     {
         if (!automatic)
@@ -77,12 +110,19 @@ int main()
         last_local = local;
         last_total = shared_total;
         last_thread = per_thread;
-        printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u\n", compute,
-               logic_table(), logic_header(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
-               splice_status().generation);
+        int helper = helper_calls();
+        went_back += (last_helper && helper != last_helper + 1) || helper < 500 || logic_constructed() != 142;
+        last_helper = helper;
+        printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u spin=%d spins=%ld "
+               "thread_errors=%d\n",
+               compute, logic_table(), logic_header(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
+               splice_status().generation, logic_spin(0), spins.load(), thread_errors.load());
         fflush(stdout);
         sleep_ms(50);
     }
+    threads_stop = true;
+    for (std::thread &thread : threads)
+        thread.join();
     splice_shutdown();
     printf("end\n");
     return 0;

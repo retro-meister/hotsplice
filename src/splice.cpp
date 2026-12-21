@@ -553,6 +553,10 @@ static bool apply_ready()
     ctx.has_ready = false;
     os_unlock(&ctx.mutex);
 
+    // The build's events may still be waiting in the queue. They go out first, so events always arrive in order.
+    if (!on_splice_thread && !ctx.quiet)
+        events_flush();
+
     Array<const char *> files = {};
     for (u32 i = 0; i < patch.units.count; i++)
         array_push(&files, (const char *)ctx.units[(u32)patch.units[i].unit].source);
@@ -854,6 +858,11 @@ extern "C" bool splice_init(const Splice_Config *config)
         return false;
     }
     char *commands_path = find_compile_commands(ctx.config.compile_commands);
+#ifdef _WIN32
+    // MSVC records every compile command in the PDB, so compile_commands.json is optional on Windows.
+    bool from_pdb = !commands_path && (commands_path = platform_commands_from_pdb(&ctx.commands)) != nullptr;
+    if (!from_pdb)
+#endif
     if (!commands_path || !commands_read(commands_path, &ctx.commands, &error))
     {
         log_message(SPLICE_LOG_ERROR, "Splice is off: %s",
