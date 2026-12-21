@@ -6,6 +6,8 @@ splice_dir=$1
 work=$2
 log=$work/log.txt
 failures=0
+# The crash check must not wait for someone to answer on the terminal.
+export SPLICE_CRASH_ACTION=${SPLICE_CRASH_ACTION:-leave}
 
 rm -rf "$work"
 mkdir -p "$work"
