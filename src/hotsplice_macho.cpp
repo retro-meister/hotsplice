@@ -107,10 +107,31 @@ static bool macho_section_is_thread_local(const Macho_Section *section)
     return type >= S_THREAD_LOCAL_REGULAR && type <= S_THREAD_LOCAL_INIT_FUNCTION_POINTERS;
 }
 
+// A patch is linked from the changed files of a module only, and names things in the module's other files. Most
+// of those names go through a pointer that hotsplice fills in after loading. A name with hidden visibility does
+// not: the compiler addresses it directly, and the linker refuses that for a name it cannot find. Such a name gets
+// a stand-in, in sections of its own so it can be told apart from what the patch really defines. See
+// macho_write_stand_ins().
+static const char *const MACHO_STAND_IN_CODE = "__hs_stubs";
+static const char *const MACHO_STAND_IN_DATA = "__hs_data";
+static const char *const MACHO_STAND_IN_POINTER = "hotsplice.to.";
+
+static bool macho_section_is_stand_in(const Macho_Section *section)
+{
+    return str_eq(section->name, MACHO_STAND_IN_CODE) || str_eq(section->name, MACHO_STAND_IN_DATA);
+}
+
 // Names the compiler made up for its own use start with 'l' or 'L'. Real C names start with '_'.
 static bool macho_name_is_private(const char *name)
 {
     return name[0] == 'l' || name[0] == 'L' || !name[0];
+}
+
+// True for a symbol every file of its module can name. That includes one with hidden visibility: the linker
+// stops listing it as external once the module is linked, but keeps the mark that says it used to be.
+static bool macho_symbol_is_global(const struct nlist_64 *symbol)
+{
+    return symbol->n_type & (N_EXT | N_PEXT);
 }
 
 struct Macho_Owner
@@ -185,11 +206,14 @@ static void macho_read_image(Macho *macho, Image *image)
         const char *name = macho->strings + symbol->n_un.n_strx;
         if (macho_name_is_private(name) || symbol->n_sect == 0 || symbol->n_sect > macho->sections.count)
             continue;
+        if (macho_section_is_stand_in(&macho->sections[symbol->n_sect - 1u]))
+            continue;
         Image_Symbol *out = array_add(&image->symbols);
         out->name = name;
         out->address = symbol->n_value + (u64)macho->slide;
         out->kind = macho_section_kind(&macho->sections[symbol->n_sect - 1u]);
-        out->global = symbol->n_type & N_EXT;
+        out->global = macho_symbol_is_global(symbol);
+        out->exported = (symbol->n_type & N_EXT) && !(symbol->n_type & N_PEXT);
         out->unit = -1;
         if (!out->global)
         {
@@ -209,27 +233,66 @@ static void macho_read_image(Macho *macho, Image *image)
     array_free(&owners);
 }
 
-// Reads the running program. `build_id` receives 32 hex digits that change whenever the program is relinked.
-static bool platform_read_program(Image *image, char *build_id, Builder *error)
+// Adds one loaded image to `image` as a module, if it has a symbol table that says which files it was built from.
+static bool macho_read_module(Image *image, const mach_header_64 *header, i64 slide, const char *path)
 {
-    const mach_header_64 *header = (const mach_header_64 *)_NSGetMachExecuteHeader();
-    i64 slide = 0;
-    for (u32 i = 0; i < _dyld_image_count(); i++)
-        if ((const void *)_dyld_get_image_header(i) == (const void *)header)
-            slide = _dyld_get_image_vmaddr_slide(i);
     Macho macho;
     if (!macho_open(&macho, header, true, slide))
-    {
-        builder_add(error, "The program has no symbol table\n");
         return false;
-    }
-    macho_read_image(&macho, image);
-    for (int i = 0; i < 16; i++)
-        snprintf(build_id + i * 2, 3, "%02x", macho.uuid[i]);
-    array_free(&macho.sections);
-    if (!image->units.count)
+    Image found = {};
+    macho_read_image(&macho, &found);
+    if (found.units.count)
     {
-        builder_add(error, "The program has no debug information. Build it with -g and do not strip it.\n");
+        u32 module = image->modules.count, first_unit = image->units.count;
+        Image_Module *out = array_add(&image->modules);
+        out->path = os_real_path(path);
+        for (int i = 0; i < 16; i++)
+            snprintf(out->build_id + i * 2, 3, "%02x", macho.uuid[i]);
+        for (u32 i = 0; i < found.units.count; i++)
+        {
+            found.units[i].module = module;
+            array_push(&image->units, found.units[i]);
+        }
+        for (u32 i = 0; i < found.symbols.count; i++)
+        {
+            found.symbols[i].module = module;
+            if (found.symbols[i].unit >= 0)
+                found.symbols[i].unit += (i32)first_unit;
+            array_push(&image->symbols, found.symbols[i]);
+        }
+    }
+    bool is_module = found.units.count > 0;
+    array_free(&found.units); // The strings now belong to `image`.
+    array_free(&found.symbols);
+    array_free(&macho.sections);
+    return is_module;
+}
+
+// Reads the running program: the executable first, then every shared library loaded with it that was built with
+// debug information. The system's own libraries are left out.
+static bool platform_read_program(Image *image, Builder *error)
+{
+    const mach_header_64 *program = (const mach_header_64 *)_NSGetMachExecuteHeader();
+    for (int pass = 0; pass < 2; pass++)
+        for (u32 i = 0; i < _dyld_image_count(); i++)
+        {
+            const mach_header_64 *header = (const mach_header_64 *)_dyld_get_image_header(i);
+            const char *path = _dyld_get_image_name(i);
+            bool is_program = (const void *)header == (const void *)program;
+            if (is_program != (pass == 0) || !header || !path)
+                continue;
+            if (!is_program && ((header->flags & MH_DYLIB_IN_CACHE) || str_starts(path, "/usr/lib/") || str_starts(path, "/System/")))
+                continue;
+            bool is_module = macho_read_module(image, header, _dyld_get_image_vmaddr_slide(i), path);
+            if (is_program && !is_module)
+            {
+                builder_add(error, "The program has no debug information. Build it with -g and do not strip it.\n");
+                return false;
+            }
+        }
+    if (!image->modules.count)
+    {
+        builder_add(error, "Could not find the program among the loaded images\n");
         return false;
     }
     return true;
@@ -289,9 +352,84 @@ static bool platform_prepare_object(const char *path, Builder *error)
     return ok;
 }
 
+static bool macho_reloc_is_direct_address(u32 type)
+{
+    return type == ARM64_RELOC_PAGE21 || type == ARM64_RELOC_PAGEOFF12;
+}
+
+// Writes the assembly file of stand-ins for a patch: one for every name the patch's objects address directly but
+// none of them defines. A variable's stand-in is a placeholder, and every reference to it is re-aimed at the real
+// variable after loading. A function's stand-in jumps to the real function through a pointer filled in after
+// loading, which is what calls to it use; places that take the function's address are re-aimed like a variable.
+// Returns false if no stand-in is needed. Called with the program's symbol table locked.
+static bool macho_write_stand_ins(u32 module, const Patch_Unit *units, u32 unit_count, const char *path)
+{
+    Symbol_Table defined = {}, written = {};
+    Builder text = {};
+    for (int pass = 0; pass < 2; pass++)
+        for (u32 u = 0; u < unit_count; u++)
+        {
+            u8 *data;
+            size_t size;
+            Macho object;
+            if (!os_read_file(units[u].object, &data, &size))
+                continue;
+            if (!macho_open(&object, (const mach_header_64 *)data, false, 0))
+            {
+                free(data);
+                continue;
+            }
+            for (u32 i = 0; i < object.symbol_count && pass == 0; i++)
+            {
+                const struct nlist_64 *symbol = &object.symbols[i];
+                if (!(symbol->n_type & N_STAB) && (symbol->n_type & N_TYPE) == N_SECT && macho_symbol_is_global(symbol))
+                    symbol_add(&defined, 0, str_copy(object.strings + symbol->n_un.n_strx), SYMBOL_CONST, 0);
+            }
+            for (u32 s = 0; s < object.sections.count && pass == 1; s++)
+            {
+                const Macho_Section *section = &object.sections[s];
+                const relocation_info *relocs = (const relocation_info *)(data + section->reloc_offset);
+                for (u32 r = 0; r < section->reloc_count; r++)
+                {
+                    const relocation_info *reloc = &relocs[r];
+                    if (!reloc->r_extern || reloc->r_symbolnum >= object.symbol_count || !macho_reloc_is_direct_address(reloc->r_type))
+                        continue;
+                    const struct nlist_64 *symbol = &object.symbols[reloc->r_symbolnum];
+                    const char *name = object.strings + symbol->n_un.n_strx;
+                    if ((symbol->n_type & N_TYPE) != N_UNDF || symbol_find(&defined, 0, name) || symbol_find(&written, 0, name))
+                        continue;
+                    // A name the program does not have either is left for the linker to report.
+                    Symbol *known = program_find_global(module, name);
+                    if (!known)
+                        continue;
+                    symbol_add(&written, 0, str_copy(name), SYMBOL_CONST, 0);
+                    if (known->kind == SYMBOL_FUNCTION)
+                        builder_printf(&text,
+                                       "    .section __TEXT,%s,regular,pure_instructions\n    .p2align 2\n    .private_extern \"%s\"\n    .globl \"%s\"\n\"%s\":\n"
+                                       "    adrp x16, \"%s%s\"@PAGE\n    ldr x16, [x16, \"%s%s\"@PAGEOFF]\n    br x16\n"
+                                       "    .section __DATA,%s\n    .p2align 3\n\"%s%s\":\n    .quad 0\n",
+                                       MACHO_STAND_IN_CODE, name, name, name, MACHO_STAND_IN_POINTER, name, MACHO_STAND_IN_POINTER, name,
+                                       MACHO_STAND_IN_DATA, MACHO_STAND_IN_POINTER, name);
+                    else
+                        builder_printf(&text, "    .section __DATA,%s\n    .p2align 3\n    .private_extern \"%s\"\n    .globl \"%s\"\n\"%s\":\n    .quad 0\n",
+                                       MACHO_STAND_IN_DATA, name, name, name);
+                }
+            }
+            array_free(&object.sections);
+            free(data);
+        }
+    bool any = text.count > 0;
+    if (any)
+        os_write_file(path, builder_text(&text), text.count);
+    builder_free(&text);
+    symbol_table_free(&defined);
+    symbol_table_free(&written);
+    return any;
+}
+
 // The command that links patch objects into a library. Flags that pick the target system are taken over from the
 // compile command so the linker does not complain about a mismatch.
-static void platform_link_command(const Command *command, const Patch_Unit *units, u32 unit_count, const char *library, Array<char *> *out)
+static void platform_link_command(const Command *command, u32 module, const Patch_Unit *units, u32 unit_count, const char *library, Array<char *> *out)
 {
     array_push(out, command->arguments.data[0]);
     for (u32 i = 1; i < command->arguments.count; i++)
@@ -313,6 +451,11 @@ static void platform_link_command(const Command *command, const Patch_Unit *unit
     array_push(out, str_copy(library));
     for (u32 i = 0; i < unit_count; i++)
         array_push(out, str_copy(units[i].object));
+    char *stand_ins = str_printf("%s.stubs.s", library);
+    if (macho_write_stand_ins(module, units, unit_count, stand_ins))
+        array_push(out, stand_ins);
+    else
+        free(stand_ins);
     array_push(out, (char *)nullptr);
 }
 
@@ -349,7 +492,7 @@ static u64 macho_loaded_address(const Macho *object, const Array<Macho_Atom> *at
         if (object_address >= section->address + section->size)
             return 0;
         const char *name = object->strings + symbol->n_un.n_strx;
-        Symbol *loaded = symbol_find(patch, (symbol->n_type & N_EXT) ? UNIT_GLOBAL : unit, name);
+        Symbol *loaded = symbol_find(patch, macho_symbol_is_global(symbol) ? UNIT_GLOBAL : unit, name);
         if (loaded)
             return loaded->address + (object_address - atom->address);
         if (low > 0 && atoms->data[low - 1].address != atom->address)
@@ -377,7 +520,7 @@ struct Macho_Reference
 };
 
 // Makes one object's code and data inside a loaded patch use the program's existing variables.
-static bool macho_fix_object(const Patch_Unit *unit, Symbol_Table *patch, Array<Code_Write> *code, Builder *error)
+static bool macho_fix_object(u32 module, const Patch_Unit *unit, Symbol_Table *patch, Array<Code_Write> *code, Builder *error)
 {
     u8 *data;
     size_t size;
@@ -404,19 +547,27 @@ static bool macho_fix_object(const Patch_Unit *unit, Symbol_Table *patch, Array<
     // the patch's own copy is the right one: new variables, read-only data and functions defined here.
     auto existing = [&](const struct nlist_64 *symbol, bool through_pointer) -> Symbol * {
         const char *name = object.strings + symbol->n_un.n_strx;
-        bool global = symbol->n_type & N_EXT;
+        bool global = macho_symbol_is_global(symbol);
         if ((symbol->n_type & N_TYPE) == N_SECT)
         {
             if (macho_section_kind(&object.sections[symbol->n_sect - 1u]) != SYMBOL_MUTABLE)
                 return nullptr;
-            Symbol *known = program_find(unit->unit, global, name);
+            Symbol *known = program_find(module, unit->unit, global, name);
             return known && known->kind == SYMBOL_MUTABLE ? known : nullptr;
         }
-        // Defined in another file. Only a reference through a pointer slot can be re-aimed, and only variables
-        // and functions need it: the slot may have been bound to a copy inside this same patch.
+        // Defined in another file.
+        Symbol *known = program_find_global(module, name);
         if (!through_pointer)
-            return nullptr;
-        Symbol *known = program_find(unit->unit, true, name);
+        {
+            // Addressed directly. If another file of this patch defines it, the address is that copy's, which is
+            // right for everything but a variable the program already has. Otherwise the address is a stand-in's.
+            Symbol *own = symbol_find(patch, UNIT_GLOBAL, name);
+            if (own)
+                return own->kind == SYMBOL_MUTABLE && known && known->kind == SYMBOL_MUTABLE ? known : nullptr;
+            return known;
+        }
+        // Through a pointer slot. Only variables and functions need re-aiming: the slot may have been bound to a
+        // copy inside this same patch.
         return known && known->kind != SYMBOL_CONST ? known : nullptr;
     };
 
@@ -533,9 +684,9 @@ static bool macho_fix_object(const Patch_Unit *unit, Symbol_Table *patch, Array<
     return ok;
 }
 
-// Loads a patch library and connects it to the running program. On success `image` lists what the patch defines,
-// with units numbered as in `units`.
-static bool platform_apply_patch(const char *library, const Patch_Unit *units, u32 unit_count, Image *image, Builder *error)
+// Loads a patch library for `module` and connects it to the running program. On success `image` lists what the
+// patch defines, with units numbered as in `units`.
+static bool platform_apply_patch(u32 module, const char *library, const Patch_Unit *units, u32 unit_count, Image *image, Builder *error)
 {
     if (!os_load_library(library, error))
         return false;
@@ -595,7 +746,7 @@ static bool platform_apply_patch(const char *library, const Patch_Unit *units, u
                 continue;
             const char *name = loaded.strings + loaded.symbols[index].n_un.n_strx;
             u64 slot = section->address + (u64)slide + i * 8ull;
-            Symbol *known = symbol_find(&program_symbols, UNIT_GLOBAL, name);
+            Symbol *known = program_find_global(module, name);
             Symbol *own = symbol_find(&patch, UNIT_GLOBAL, name);
             if (known && !(own && own->kind == SYMBOL_CONST))
             {
@@ -610,9 +761,22 @@ static bool platform_apply_patch(const char *library, const Patch_Unit *units, u
         }
     }
 
+    // The stand-ins for functions jump through a pointer, which gets the real function's address here.
+    size_t prefix = strlen(MACHO_STAND_IN_POINTER);
+    for (u32 i = 0; i < loaded.symbol_count && ok; i++)
+    {
+        const struct nlist_64 *symbol = &loaded.symbols[i];
+        const char *name = loaded.strings + symbol->n_un.n_strx;
+        if ((symbol->n_type & N_STAB) || (symbol->n_type & N_TYPE) != N_SECT || strncmp(name, MACHO_STAND_IN_POINTER, prefix) != 0)
+            continue;
+        Symbol *known = program_find_global(module, name + prefix);
+        u64 address = known ? symbol_address(known) : 0;
+        ok = known && os_write_data(symbol->n_value + (u64)slide, &address, 8);
+    }
+
     Array<Code_Write> code = {};
     for (u32 u = 0; u < unit_count && ok; u++)
-        ok = macho_fix_object(&units[u], &patch, &code, error);
+        ok = macho_fix_object(module, &units[u], &patch, &code, error);
     if (ok && !os_write_code(code.data, code.count))
     {
         builder_add(error, "Could not write into the patch's code\n");

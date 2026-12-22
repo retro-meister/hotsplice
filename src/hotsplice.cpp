@@ -79,11 +79,54 @@ struct Queued_Event
     char *message;
 };
 
-// A linked patch that has not been loaded yet.
-struct Ready_Patch
+// The changed files of one module, and the library they are linked into.
+struct Patch_Part
 {
+    u32 module;
+    i32 command; // The compile command of one of the files, which names the compiler to link with.
     char *library;
     Array<Patch_Unit> units;
+};
+
+// Linked patches that have not been loaded yet: one part for every module with changed files.
+struct Ready_Patch
+{
+    Array<Patch_Part> parts;
+};
+
+static void ready_patch_free(Ready_Patch *patch)
+{
+    for (u32 p = 0; p < patch->parts.count; p++)
+    {
+        Patch_Part *part = &patch->parts[p];
+        for (u32 i = 0; i < part->units.count; i++)
+            free((void *)part->units[i].object);
+        array_free(&part->units);
+        free(part->library);
+    }
+    array_free(&patch->parts);
+}
+
+// Adds an object to the part for its module, which is made if this is the module's first object.
+static void ready_patch_add(Ready_Patch *patch, u32 module, i32 command, i32 unit, const char *object)
+{
+    Patch_Part *part = nullptr;
+    for (u32 p = 0; p < patch->parts.count && !part; p++)
+        if (patch->parts[p].module == module)
+            part = &patch->parts[p];
+    if (!part)
+    {
+        part = array_add(&patch->parts);
+        part->module = module;
+    }
+    part->command = command;
+    array_push(&part->units, Patch_Unit{unit, str_copy(object)});
+}
+
+// A module whose code can be replaced: the executable, or a shared library that was loaded with it.
+struct Module
+{
+    char *path;
 };
 
 // Everything hotsplice keeps while it runs.
@@ -103,6 +146,7 @@ struct Context
     Os_Thread worker;
     Os_Thread scanner;
 
+    Array<Module> modules;
     Array<Unit> units;
     Array<Command> commands;
     Array<Watched_File> files;
@@ -305,6 +349,25 @@ static bool unit_wanted(const Unit *unit)
     return !ctx.config.filter || ctx.config.filter(ctx.config.user, unit->source);
 }
 
+// Links each part of a patch into its own library. The linkers' output is added to `output`.
+static bool link_patch(Ready_Patch *patch, Builder *output)
+{
+    bool linked = true;
+    for (u32 p = 0; p < patch->parts.count && linked; p++)
+    {
+        Patch_Part *part = &patch->parts[p];
+        part->library = str_printf("%s/patch.%llx.%u%s", ctx.cache, (unsigned long long)ctx.session, ++ctx.patch_count,
+                                   PLATFORM_LIBRARY_SUFFIX);
+        Array<char *> link = {};
+        os_lock(&ctx.mutex); // The link command may look things up in the program's symbol table.
+        platform_link_command(&ctx.commands[(u32)part->command], part->module, part->units.data, part->units.count, part->library, &link);
+        os_unlock(&ctx.mutex);
+        linked = os_run(link.data, ctx.cache, output);
+        array_free(&link);
+    }
+    return linked;
+}
+
 // Compiles every changed unit and links all compiled-but-not-yet-loaded objects into a patch.
 static void build_changed()
 {
@@ -388,54 +451,36 @@ static void build_changed()
     // A patch is only linked when nothing is broken; a half-updated program would be worse than a stale one.
     Ready_Patch patch = {};
     u32 failed = 0;
-    i32 link_command = -1;
     os_lock(&ctx.mutex);
     for (u32 i = 0; i < ctx.units.count; i++)
     {
         Unit *unit = &ctx.units[i];
         failed += unit->failed;
         if (unit->pending_object)
-        {
-            array_push(&patch.units, Patch_Unit{(i32)i, str_copy(unit->pending_object)});
-            link_command = unit->command;
-        }
+            ready_patch_add(&patch, unit->module, unit->command, (i32)i, unit->pending_object);
     }
     ctx.files_failed = failed;
     if (failed)
         ctx.state = HOTSPLICE_STATE_FAILED;
     os_unlock(&ctx.mutex);
-    if (failed || !patch.units.count)
+    if (failed || !patch.parts.count)
     {
-        for (u32 i = 0; i < patch.units.count; i++)
-            free((void *)patch.units[i].object);
-        array_free(&patch.units);
+        ready_patch_free(&patch);
         event_simple(HOTSPLICE_EVENT_RELOAD_END, false, nullptr, nullptr, 0);
         return;
     }
 
-    patch.library = str_printf("%s/patch.%llx.%u%s", ctx.cache, (unsigned long long)ctx.session, ++ctx.patch_count,
-                               PLATFORM_LIBRARY_SUFFIX);
-    Array<char *> link = {};
-    os_lock(&ctx.mutex); // The link command may look things up in the program's symbol table.
-    platform_link_command(&ctx.commands[(u32)link_command], patch.units.data, patch.units.count, patch.library, &link);
-    os_unlock(&ctx.mutex);
     Builder output = {};
     event_simple(HOTSPLICE_EVENT_LINK_BEGIN, true, nullptr, nullptr, 0);
-    bool linked = os_run(link.data, ctx.cache, &output);
+    bool linked = link_patch(&patch, &output);
     event_simple(HOTSPLICE_EVENT_LINK_END, linked, nullptr, builder_text(&output), 0);
     builder_free(&output);
-    array_free(&link);
 
     os_lock(&ctx.mutex);
     if (linked)
     {
         if (ctx.has_ready)
-        {
-            for (u32 i = 0; i < ctx.ready.units.count; i++)
-                free((void *)ctx.ready.units[i].object);
-            array_free(&ctx.ready.units);
-            free(ctx.ready.library);
-        }
+            ready_patch_free(&ctx.ready);
         ctx.ready = patch;
         ctx.has_ready = true;
         ctx.ready_since_ms = os_now_ms();
@@ -447,10 +492,7 @@ static void build_changed()
     os_unlock(&ctx.mutex);
     if (!linked)
     {
-        for (u32 i = 0; i < patch.units.count; i++)
-            free((void *)patch.units[i].object);
-        array_free(&patch.units);
-        free(patch.library);
+        ready_patch_free(&patch);
         event_simple(HOTSPLICE_EVENT_RELOAD_END, false, nullptr, nullptr, 0);
     }
 }
@@ -471,8 +513,8 @@ static bool symbol_is_compiler_piece(const char *name)
     return false;
 }
 
-// Records what a loaded patch defines and sends every older version of its functions to the new ones.
-static void commit_patch(Image *image)
+// Records what a loaded patch for `module` defines and sends every older version of its functions to the new ones.
+static void commit_patch(Image *image, u32 module)
 {
     Array<Code_Write> pads = {}, entries = {};
     u32 unreachable = 0;
@@ -481,11 +523,11 @@ static void commit_patch(Image *image)
         Image_Symbol *found = &image->symbols[i];
         if (!found->global && found->unit < 0)
             continue;
-        i32 unit = found->global ? UNIT_GLOBAL : found->unit;
+        i32 unit = found->global ? module_scope(module) : found->unit;
         Symbol *known = symbol_find(&program_symbols, unit, found->name);
         if (!known)
         {
-            symbol_add(&program_symbols, unit, found->name, found->kind, found->address);
+            symbol_add(&program_symbols, unit, found->name, found->kind, found->address)->exported = found->exported;
             continue;
         }
         if (found->kind == SYMBOL_CONST && known->kind == SYMBOL_CONST)
@@ -519,41 +561,68 @@ static void manifest_write()
     builder_printf(&text, "build\t%s\n", ctx.build_id);
     for (u32 i = 0; i < ctx.units.count; i++)
         if (ctx.units[i].applied_object)
-            builder_printf(&text, "unit\t%s\t%s\t%d\n", ctx.units[i].source, ctx.units[i].applied_object, ctx.units[i].deoptimized);
+            builder_printf(&text, "unit\t%s\t%s\t%d\t%s\n", ctx.units[i].source, ctx.units[i].applied_object, ctx.units[i].deoptimized,
+                           ctx.modules[ctx.units[i].module].path);
     char *path = str_printf("%s/manifest.txt", ctx.cache);
     os_write_file(path, builder_text(&text), text.count);
     free(path);
     builder_free(&text);
 }
 
-// Loads a patch and switches the program over to it. The mutex must be held.
-static bool patch_load(const Ready_Patch *patch)
+// Loads one module's part of a patch and switches the module over to it. The mutex must be held.
+static bool part_load(const Patch_Part *part)
 {
     Image image = {};
     Builder error = {};
-    bool ok = platform_apply_patch(patch->library, patch->units.data, patch->units.count, &image, &error);
+    bool ok = platform_apply_patch(part->module, part->library, part->units.data, part->units.count, &image, &error);
     if (ok)
     {
-        commit_patch(&image);
-        ctx.generation++;
-        for (u32 i = 0; i < patch->units.count; i++)
+        commit_patch(&image, part->module);
+        for (u32 i = 0; i < part->units.count; i++)
         {
-            Unit *unit = &ctx.units[(u32)patch->units.data[i].unit];
+            Unit *unit = &ctx.units[(u32)part->units.data[i].unit];
             free(unit->applied_object);
-            unit->applied_object = str_copy(patch->units.data[i].object);
+            unit->applied_object = str_copy(part->units.data[i].object);
             if (unit->pending_object && str_eq(unit->pending_object, unit->applied_object))
             {
                 free(unit->pending_object);
                 unit->pending_object = nullptr;
             }
         }
-        manifest_write();
     }
     else
-        log_message(HOTSPLICE_LOG_ERROR, "Could not apply the patch: %s", builder_text(&error));
+        log_message(HOTSPLICE_LOG_ERROR, "Could not apply the patch for %s: %s", path_file_name(ctx.modules[part->module].path),
+                    builder_text(&error));
     builder_free(&error);
     image_free(&image);
     return ok;
+}
+
+// Loads every part of a patch. Returns how many files were switched over, and in `ok` whether every part worked.
+// The files of a part that failed stay waiting, and go into the next patch. The mutex must be held.
+static u32 patch_load(const Ready_Patch *patch, bool *ok)
+{
+    // Shared libraries go first and the executable last. A new function is usually added to a library and called
+    // from the program, and the caller can only be connected once the function is there.
+    u32 files = 0;
+    *ok = true;
+    for (u32 module = ctx.modules.count; module-- > 0;)
+        for (u32 p = 0; p < patch->parts.count; p++)
+        {
+            const Patch_Part *part = &patch->parts.data[p];
+            if (part->module != module)
+                continue;
+            if (part_load(part))
+                files += part->units.count;
+            else
+                *ok = false;
+        }
+    if (files)
+    {
+        ctx.generation++;
+        manifest_write();
+    }
+    return files;
 }
 
 // Applies the waiting patch, if there is one. Returns true if the program's code changed.
@@ -575,8 +644,9 @@ static bool apply_ready()
         events_flush();
 
     Array<const char *> files = {};
-    for (u32 i = 0; i < patch.units.count; i++)
-        array_push(&files, (const char *)ctx.units[(u32)patch.units[i].unit].source);
+    for (u32 p = 0; p < patch.parts.count; p++)
+        for (u32 i = 0; i < patch.parts[p].units.count; i++)
+            array_push(&files, (const char *)ctx.units[(u32)patch.parts[p].units[i].unit].source);
     Hotsplice_Event event = {};
     event.kind = HOTSPLICE_EVENT_PATCH_BEGIN;
     event.ok = true;
@@ -585,7 +655,8 @@ static bool apply_ready()
     event_send(event);
 
     os_lock(&ctx.mutex);
-    bool ok = patch_load(&patch);
+    bool ok;
+    u32 loaded = patch_load(&patch, &ok);
     if (!ctx.has_ready && ctx.state == HOTSPLICE_STATE_READY)
         ctx.state = ok ? HOTSPLICE_STATE_IDLE : HOTSPLICE_STATE_FAILED;
     os_unlock(&ctx.mutex);
@@ -594,15 +665,12 @@ static bool apply_ready()
     event.ok = ok;
     event_send(event);
     event_simple(HOTSPLICE_EVENT_RELOAD_END, ok, nullptr, nullptr, 0);
-    if (ok)
-        log_message(HOTSPLICE_LOG_INFO, "Reloaded %u file%s", files.count, files.count == 1 ? "" : "s");
+    if (loaded)
+        log_message(HOTSPLICE_LOG_INFO, "Reloaded %u file%s", loaded, loaded == 1 ? "" : "s");
 
-    for (u32 i = 0; i < patch.units.count; i++)
-        free((void *)patch.units[i].object);
-    array_free(&patch.units);
     array_free(&files);
-    free(patch.library);
-    return ok;
+    ready_patch_free(&patch);
+    return loaded > 0;
 }
 
 // One round of work: look for changes, and build if there are any that have settled. `forced` skips the settling.
@@ -779,7 +847,6 @@ static void reuse_patches()
     if (!found)
         return;
     Ready_Patch patch = {};
-    i32 link_command = -1;
     bool same_build = false;
     char *line = (char *)data;
     while (*line)
@@ -789,9 +856,9 @@ static void reuse_patches()
             end++;
         char *next = *end ? end + 1 : end;
         *end = 0;
-        char *fields[4] = {line, nullptr, nullptr, nullptr};
+        char *fields[5] = {line, nullptr, nullptr, nullptr, nullptr};
         int field_count = 1;
-        for (char *c = line; *c && field_count < 4; c++)
+        for (char *c = line; *c && field_count < 5; c++)
             if (*c == '\t')
             {
                 *c = 0;
@@ -799,43 +866,36 @@ static void reuse_patches()
             }
         if (str_eq(fields[0], "build") && field_count >= 2)
             same_build = str_eq(fields[1], ctx.build_id);
-        else if (str_eq(fields[0], "unit") && field_count == 4 && same_build)
+        else if (str_eq(fields[0], "unit") && field_count == 5 && same_build)
         {
             for (u32 i = 0; i < ctx.units.count; i++)
             {
                 Unit *unit = &ctx.units[i];
-                if (unit->command < 0 || !str_eq(unit->source, fields[1]))
+                if (unit->command < 0 || !str_eq(unit->source, fields[1]) || !str_eq(ctx.modules[unit->module].path, fields[4]))
                     continue;
                 // An object older than its source is out of date: the file was edited while the program was off.
                 u64 object_time = os_file_time(fields[2]);
                 if (!object_time || object_time < os_file_time(unit->source))
                     continue;
                 unit->deoptimized = fields[3][0] == '1';
-                array_push(&patch.units, Patch_Unit{(i32)i, str_copy(fields[2])});
-                link_command = unit->command;
+                ready_patch_add(&patch, unit->module, unit->command, (i32)i, fields[2]);
             }
         }
         line = next;
     }
     free(data);
-    if (!patch.units.count)
+    if (!patch.parts.count)
         return;
 
-    patch.library = str_printf("%s/patch.%llx.%u%s", ctx.cache, (unsigned long long)ctx.session, ++ctx.patch_count,
-                               PLATFORM_LIBRARY_SUFFIX);
-    Array<char *> link = {};
-    platform_link_command(&ctx.commands[(u32)link_command], patch.units.data, patch.units.count, patch.library, &link);
     Builder output = {};
-    if (os_run(link.data, ctx.cache, &output) && patch_load(&patch))
-        log_message(HOTSPLICE_LOG_INFO, "Applied the previous run's changes to %u file%s", patch.units.count, patch.units.count == 1 ? "" : "s");
+    bool ok = false;
+    u32 loaded = link_patch(&patch, &output) ? patch_load(&patch, &ok) : 0;
+    if (loaded)
+        log_message(HOTSPLICE_LOG_INFO, "Applied the previous run's changes to %u file%s", loaded, loaded == 1 ? "" : "s");
     else if (output.count)
         log_message(HOTSPLICE_LOG_WARNING, "Could not reuse the previous run's patches: %s", builder_text(&output));
     builder_free(&output);
-    array_free(&link);
-    for (u32 i = 0; i < patch.units.count; i++)
-        free((void *)patch.units[i].object);
-    array_free(&patch.units);
-    free(patch.library);
+    ready_patch_free(&patch);
 }
 
 // True for the names hotsplice gives the objects and patches it builds: they carry a run's number in hexadecimal
@@ -917,12 +977,22 @@ extern "C" bool hotsplice_init(const Hotsplice_Config *config)
     ctx.executable = os_executable_path();
     Builder error = {};
     Image image = {};
-    if (!ctx.executable || !platform_read_program(&image, ctx.build_id, &error))
+    if (!ctx.executable || !platform_read_program(&image, &error))
     {
         log_message(HOTSPLICE_LOG_ERROR, "hotsplice is off: %s", builder_text(&error));
         builder_free(&error);
         return false;
     }
+    // The build id covers every module, so patches of an earlier run are only used again if none was linked since.
+    u64 id_low = 0, id_high = 1;
+    for (u32 i = 0; i < image.modules.count; i++)
+    {
+        array_push(&ctx.modules, Module{str_copy(image.modules[i].path)});
+        id_low = str_hash(image.modules[i].build_id, str_hash(image.modules[i].path, id_low));
+        id_high = str_hash(image.modules[i].path, str_hash(image.modules[i].build_id, id_high));
+    }
+    snprintf(ctx.build_id, sizeof(ctx.build_id), "%016llx%016llx", (unsigned long long)id_low, (unsigned long long)id_high);
+    program_module_count = ctx.modules.count;
     char *commands_path = find_compile_commands(ctx.config.compile_commands);
 #ifdef _WIN32
     // MSVC records every compile command in the PDB, so compile_commands.json is optional on Windows.
@@ -959,6 +1029,7 @@ extern "C" bool hotsplice_init(const Hotsplice_Config *config)
     for (u32 i = 0; i < image.units.count; i++)
     {
         Unit *unit = array_add(&ctx.units);
+        unit->module = image.units[i].module;
         unit->source = str_copy(image.units[i].source);
         unit->object = str_copy(image.units[i].object);
         unit->command = -1;
@@ -987,7 +1058,7 @@ extern "C" bool hotsplice_init(const Hotsplice_Config *config)
     {
         const Image_Symbol *symbol = &image.symbols[i];
         if (symbol->global)
-            symbol_add(&program_symbols, UNIT_GLOBAL, symbol->name, symbol->kind, symbol->address);
+            symbol_add(&program_symbols, module_scope(symbol->module), symbol->name, symbol->kind, symbol->address)->exported |= symbol->exported;
         else if (symbol->unit >= 0)
             symbol_add(&program_symbols, symbol->unit, symbol->name, symbol->kind, symbol->address);
     }

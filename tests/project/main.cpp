@@ -1,5 +1,6 @@
 // The program the tests reload. It prints one line of values every tick and reacts to trigger files in its folder.
 #include "shared.h"
+#include "shlib.h"
 #include "hotsplice.h"
 
 #include <stdio.h>
@@ -85,6 +86,7 @@ int main()
 
     Thing thing = {1};
     int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, last_helper = 0, last_rich = 0, went_back = 0, recovered = 0;
+    int last_shlib_calls = 0, last_state = 0, last_inner = 0;
     for (int tick = 0; tick < 3000 && !triggered("stop"); tick++)
     {
         if (!automatic)
@@ -119,10 +121,16 @@ int main()
         int rich = rich_value(), rich_count = rich_calls();
         went_back += last_rich && rich_count != last_rich + 1;
         last_rich = rich_count;
+        // The shared library's variables: one static, one the program reads directly, one only the library can name.
+        int shlib = shlib_value(), shlib_count = shlib_calls(), inner = shlib_inner_seen();
+        went_back += (last_shlib_calls && shlib_count != last_shlib_calls + 1) || shlib_count < 900 || shlib_state <= last_state || inner <= last_inner;
+        last_shlib_calls = shlib_count;
+        last_state = shlib_state;
+        last_inner = inner;
         printf("tick compute=%d table=%d header=%d other=%d helper=%d method=%d extra=%d back=%d recovered=%d generation=%u spin=%d spins=%ld "
-               "thread_errors=%d rich=%d\n",
+               "thread_errors=%d rich=%d shlib=%d uses=%d\n",
                compute, logic_table(), logic_header(), other_value(), helper_value(), thing.method(), logic_extra(), went_back, recovered,
-               hotsplice_status().generation, logic_spin(0), spins.load(), thread_errors.load(), rich);
+               hotsplice_status().generation, logic_spin(0), spins.load(), thread_errors.load(), rich, shlib, uses_shlib());
         fflush(stdout);
         sleep_ms(50);
     }

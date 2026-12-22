@@ -1,7 +1,7 @@
 # hotsplice_enable(target...)
 #
 # Makes the targets reloadable: adds the compiler and linker flags hotsplice needs, defines HOTSPLICE_ENABLED=1 and links
-# the hotsplice library. Call it for the executable and for every static library of yours that goes into it.
+# the hotsplice library. Call it for the executable and for every library of yours that it uses, static or shared.
 #
 # It does nothing in Release and MinSizeRel builds. There, hotsplice.h turns every call into a no-op.
 
@@ -14,7 +14,8 @@ function(hotsplice_enable)
         target_include_directories(${target} PRIVATE ${hotsplice_include})
         target_compile_definitions(${target} PRIVATE "$<${on}:HOTSPLICE_ENABLED=1>")
         get_target_property(type ${target} TYPE)
-        if(NOT type STREQUAL "STATIC_LIBRARY" AND NOT type STREQUAL "OBJECT_LIBRARY")
+        # hotsplice itself goes into the executable only. One copy looks after every module.
+        if(type STREQUAL "EXECUTABLE")
             target_link_libraries(${target} PRIVATE "$<${on}:hotsplice>")
         endif()
 

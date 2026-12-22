@@ -31,8 +31,9 @@ stop() {
     rm -f "$work/build/stop"
 }
 
-# Waits until a new line of output matches the pattern. A fourth argument gives the line count to look from, for
-# two checks on one action where the second line could arrive before the first check returns.
+# Waits until a new line of output matches the pattern. A fourth argument gives the line count to look from: 0 for
+# a line the program prints as it starts, or an earlier count for two checks on one action, where the second line
+# could arrive before the first check returns.
 expect() {
     local what=$1 pattern=$2 seconds=${3:-30}
     local from=${4:-$(wc -l < "$log")}
@@ -76,8 +77,9 @@ PY
 
 echo "== Synchronized mode"
 start
-expect "the program starts with hotsplice on" "^start ok=1 compute=1 other=5"
+expect "the program starts with hotsplice on" "^start ok=1 compute=1 other=5" 30 0
 expect "values before any edit" "tick compute=1 table=10 header=1 other=5 helper=3 method=8 extra=0 back=0"
+expect "the shared library's values before any edit" " shlib=11 uses=111$"
 
 edit logic.cpp "return 1;" "return 2;"
 expect "a changed function takes effect" "tick compute=2 "
@@ -95,9 +97,9 @@ edit other.c "return 5 +" "return 6 +"
 expect "a changed C file takes effect" " other=6 "
 
 edit rich.cpp "return value * 2;" "return value * 3;"
-expect "a lambda changes, in a file using containers and exceptions" " rich=25$"
+expect "a lambda changes, in a file using containers and exceptions" " rich=25 "
 edit rich.cpp "return side * side;" "return side * side + 1;"
-expect "a virtual function changes for an object made by old code" " rich=26$"
+expect "a virtual function changes for an object made by old code" " rich=26 "
 
 edit logic.cpp "return value + 1;" "return value + 2;"
 expect "a function changes while other threads are running it" " spin=2 spins=[1-9]"
@@ -105,8 +107,17 @@ expect "a function changes while other threads are running it" " spin=2 spins=[1
 edit helper.cpp "return 3 +" "return 4 +"
 expect "a changed file in a static library takes effect" " helper=4 "
 
+edit shlib.cpp "return 1 +" "return 2 +"
+expect "a changed function in a shared library takes effect" " shlib=12 uses=112$"
+edit shlib_inner.cpp "return step;" "return step + 10;"
+expect "a changed function that the library does not export takes effect" " shlib=22 uses=122$"
+edit uses.cpp "return 100 *" "return 200 *"
+expect "changed code in the program still reaches the library" " shlib=22 uses=222$"
+
+mark=$(wc -l < "$log")
 edit shared.h "(void) { return 1; }" "(void) { return 2; }"
-expect "a changed header rebuilds the files that include it" " header=2 other=6 helper=5 "
+expect "a changed header rebuilds the files that include it" " header=2 other=6 helper=5 " 30 $mark
+expect "one reload can change the program and a library together" " shlib=23 uses=223$" 30 $mark
 
 edit logic.cpp "int logic_extra() { return twice(21); }" "static int added = 5;
 static int grow() { return added++; }
@@ -149,6 +160,7 @@ expect "crash recovery leaves the crashing function" " recovered=1 " 15
 touch "$work/build/restart"
 expect "hot-restart starts the program again" "^start ok=1 compute=3 other=7"
 expect "hot-restart keeps every patch" "tick compute=3 table=11 header=2 other=7 helper=5 method=10 "
+expect "hot-restart keeps the patches of the shared library" " shlib=23 uses=223$"
 never "no variable lost its value" " back=[1-9]"
 never "no thread saw a wrong result" " thread_errors=[1-9]"
 stop
@@ -157,7 +169,7 @@ echo "== A normal start after a rebuild ignores old patches"
 edit logic.cpp "return 3;" "return 4;"
 cmake --build "$work/build" > "$work/build.txt" 2>&1
 start
-expect "the rebuilt program runs its own code" "^start ok=1 compute=4 "
+expect "the rebuilt program runs its own code" "^start ok=1 compute=4 " 30 0
 stop
 
 echo "== Automatic mode"

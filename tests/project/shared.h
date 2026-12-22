@@ -32,5 +32,6 @@ int rich_value();
 int rich_calls();
 int logic_thread_local();
 int helper_value();
+int uses_shlib();
 void logic_crash(int *pointer);
 #endif
