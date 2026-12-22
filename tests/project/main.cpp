@@ -86,7 +86,7 @@ int main()
 
     Thing thing = {1};
     int last_calls = 0, last_local = 0, last_total = 0, last_thread = 0, last_helper = 0, last_rich = 0, went_back = 0, recovered = 0;
-    int last_shlib_calls = 0, last_state = 0, last_inner = 0;
+    int last_shlib_calls = 0, last_state = 0, last_inner = 0, last_shlib_thread = 0;
     for (int tick = 0; tick < 3000 && !triggered("stop"); tick++)
     {
         if (!automatic)
@@ -126,6 +126,9 @@ int main()
         int shlib = shlib_value(), shlib_count = shlib_calls(), inner = shlib_inner_seen();
         went_back += 1000 * ((last_shlib_calls && shlib_count != last_shlib_calls + 1) || shlib_count < 900);
         went_back += 10000 * (shlib_state <= last_state) + 100000 * (inner <= last_inner);
+        int shlib_thread = shlib_thread_local();
+        went_back += 1000000 * (shlib_thread <= last_shlib_thread || shlib_thread < 70);
+        last_shlib_thread = shlib_thread;
         last_shlib_calls = shlib_count;
         last_state = shlib_state;
         last_inner = inner;

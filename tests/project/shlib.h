@@ -15,4 +15,5 @@
 SHLIB_API int shlib_value();
 SHLIB_API int shlib_calls();
 SHLIB_API int shlib_inner_seen();
+SHLIB_API int shlib_thread_local();
 SHLIB_API extern int shlib_state;

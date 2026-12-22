@@ -17,7 +17,7 @@ It is free and open source (MIT), and it is a library you link into your own pro
 ```cmake
 add_subdirectory(hotsplice)
 add_executable(game main.c)
-hotsplice_enable(game)      # also name every static library of yours that goes into the program
+hotsplice_enable(game)      # also name every library of yours the program uses, static or shared
 ```
 
 ```c
@@ -54,6 +54,9 @@ your own code with:
 | MSVC, compiling | `/DHOTSPLICE_ENABLED=1 /Zi /Gy` (`/Z7` works too) |
 | MSVC, linking | `/DEBUG /FUNCTIONPADMIN:16 /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO` |
 
+A shared library of yours is built with the same flags, and on MSVC linked with the same ones. hotsplice itself goes
+into the executable only.
+
 On macOS and Linux a `compile_commands.json` must exist in the executable's folder or one above it. Pass its path
 in `Hotsplice_Config.compile_commands` if it is somewhere else. On Windows it is optional: MSVC records every compile
 command in the PDB, and hotsplice reads them from there when it finds no `compile_commands.json`.
@@ -83,8 +86,10 @@ A compile error leaves the old code running and reports the compiler's output. F
 - **Optimized builds** work, with the limits optimization brings: code inlined into a function changes only when
   that function is reloaded too, and a variable the optimizer removed or split apart is new to the program when a
   hot-deoptimized file refers to it.
-- **Shared libraries** your project builds are not reloaded. The executable and the static libraries linked into it
-  are.
+- **Shared libraries loaded late.** A shared library of yours is reloaded if it was loaded before `hotsplice_init`
+  ran, which covers every library the program is linked against. One loaded after that, with `dlopen` or
+  `LoadLibrary`, is not. On Linux the thread-local variables of a library that was loaded with `dlopen` are not
+  supported either.
 - **Precompiled headers.** A change to a header inside a precompiled header needs a normal build.
 - **Windows only.** A patch cannot call a function from a DLL the program does not already import; that gives an
   error asking for a rebuild. Hot-restart starts a new process, so a debugger attached to the old one does not
@@ -194,6 +199,11 @@ runs under a debugger, the debugger sees the crash first.
 **Reload from a debugger.** While stopped at a breakpoint, run `expr (void)hotsplice_debugger_reload()` in lldb or
 `call (void)hotsplice_debugger_reload()` in gdb.
 
+**Shared libraries.** A program split into an executable and shared libraries of its own reloads as one program:
+an edit to a file of a library is patched into that library, and one reload can change several of them. Name the
+libraries in `hotsplice_enable(game engine physics)`. Libraries without debug information and the system's own are
+left alone.
+
 **Filter.** `Hotsplice_Config.filter` chooses which source files are watched, for example only your own code and not
 vendored libraries.
 
@@ -201,11 +211,12 @@ The whole API is in [include/hotsplice.h](include/hotsplice.h).
 
 ## How it works
 
-1. At start-up hotsplice reads the program's own symbol table and `compile_commands.json`, and works out which source
-   file every function and variable came from.
+1. At start-up hotsplice reads the symbol tables of the executable and of your shared libraries, and
+   `compile_commands.json`, and works out which source file every function and variable came from.
 2. A background thread watches the source files and the headers they include.
 3. A changed file is recompiled with its original command into a new object file in the cache folder.
-4. The new objects are linked into a small shared library, the patch, which the program loads.
+4. The new objects are linked into a small shared library, the patch, which the program loads. There is one patch
+   for the executable and one for each of your shared libraries that changed.
 5. References from the patch to existing globals and statics are pointed at the program's instances, so there is
    one copy of every variable.
 6. The start of each old function is overwritten with a jump to the new one. Every earlier version is redirected

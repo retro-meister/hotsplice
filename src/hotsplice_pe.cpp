@@ -28,6 +28,8 @@ static const char *PLATFORM_OBJECT_SUFFIX = ".obj";
 #pragma comment(linker, "/include:atexit")
 #endif
 
+#include <psapi.h>
+
 static u16 read_u16(const u8 *at)
 {
     u16 value;
@@ -100,11 +102,17 @@ struct Pe_Image
     u64 tls_start, tls_end;
 };
 
-static Pe_Image pe_program;        // The running executable.
-static Pe_Names pe_names;          // Names of the program's and the patches' symbols. Never freed.
-static Array<Command> pe_commands; // The compile commands recorded in the program's PDB.
-static char *pe_program_pdb;
-static u64 pe_lowest_patch; // Where the lowest patch so far was loaded.
+// One module of the running program: the executable, or a DLL of the project that was loaded with it.
+struct Pe_Module
+{
+    Pe_Image image;
+    u64 lowest_patch; // Where the lowest patch for it so far was loaded.
+};
+
+static Array<Pe_Module> pe_modules; // The executable is first.
+static Pe_Names pe_names;           // Names of the program's and the patches' symbols. Never freed.
+static Array<Command> pe_commands;  // The compile commands recorded in the modules' PDBs.
+static char *pe_program_pdb;        // The executable's PDB.
 
 static bool pe_image_open(Pe_Image *image, void *module)
 {
@@ -172,6 +180,18 @@ static bool pe_image_pdb(const Pe_Image *image, const u8 **guid, const char **pa
         return true;
     }
     return false;
+}
+
+// Notes the names the image exports, which are the ones other modules can use.
+static void pe_image_exports(const Pe_Image *image, Symbol_Table *names)
+{
+    const IMAGE_DATA_DIRECTORY *directory = &image->headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!directory->VirtualAddress || directory->Size < sizeof(IMAGE_EXPORT_DIRECTORY))
+        return;
+    const IMAGE_EXPORT_DIRECTORY *exports = (const IMAGE_EXPORT_DIRECTORY *)(image->base + directory->VirtualAddress);
+    const u32 *name_offsets = (const u32 *)(image->base + exports->AddressOfNames);
+    for (u32 i = 0; i < exports->NumberOfNames; i++)
+        symbol_add(names, 0, (const char *)(image->base + name_offsets[i]), SYMBOL_CONST, 0);
 }
 
 // --- Reading a PDB ---
@@ -429,8 +449,8 @@ enum
 };
 
 // Reads one object file's symbols: how it was compiled, and its file-local functions and variables, which are
-// added to `symbols` with the given unit number.
-static void pdb_read_module(const Pdb *pdb, const Pe_Image *image, Pe_Names *names, Pdb_Module *module, i32 unit,
+// added to `symbols` with the given unit number. `owner` is the number of the program's module the image is.
+static void pdb_read_module(const Pdb *pdb, const Pe_Image *image, Pe_Names *names, Pdb_Module *module, u32 owner, i32 unit,
                             Array<Image_Symbol> *symbols)
 {
     u32 size;
@@ -532,6 +552,7 @@ static void pdb_read_module(const Pdb *pdb, const Pe_Image *image, Pe_Names *nam
                 symbol->name = kept;
                 symbol->address = address;
                 symbol->kind = is_function ? SYMBOL_FUNCTION : kind == CV_LTHREAD32 ? SYMBOL_MUTABLE : pe_image_kind(image, section, address);
+                symbol->module = owner;
                 symbol->unit = unit;
             }
         }
@@ -553,8 +574,10 @@ static void pdb_read_module(const Pdb *pdb, const Pe_Image *image, Pe_Names *nam
 }
 
 // Adds every symbol the image shows the linker: functions and variables that are not file-local. The names point
-// into the returned stream, which the caller keeps for as long as it uses them.
-static u8 *pdb_read_publics(const Pdb *pdb, const Pe_Image *image, u32 record_stream, Array<Image_Symbol> *symbols)
+// into the returned stream, which the caller keeps for as long as it uses them. `owner` is the number of the
+// program's module the image is, and `exports` has the names it exports; nullptr for a patch.
+static u8 *pdb_read_publics(const Pdb *pdb, const Pe_Image *image, u32 record_stream, Array<Image_Symbol> *symbols, u32 owner,
+                            const Symbol_Table *exports)
 {
     u32 size;
     u8 *records = pdb_stream(pdb, record_stream, &size);
@@ -576,6 +599,8 @@ static u8 *pdb_read_publics(const Pdb *pdb, const Pe_Image *image, u32 record_st
         symbol->address = address;
         symbol->kind = pe_image_kind(image, section, address);
         symbol->global = true;
+        symbol->exported = exports && symbol_find((Symbol_Table *)exports, 0, symbol->name);
+        symbol->module = owner;
         symbol->unit = -1;
     }
     return records;
@@ -638,44 +663,38 @@ static void pe_add_command(const Pdb_Module *module, const char *source, const c
     array_push(&command->arguments, str_copy(module->source)); // The PDB keeps the source file apart from the rest.
 }
 
-// Reads the running program. `build_id` receives 32 hex digits that change whenever the program is relinked.
-static bool platform_read_program(Image *image, char *build_id, Builder *error)
+// Reads one loaded image of the program: its source files, how they were compiled and its symbols. Returns false,
+// with the reason in `error`, if hotsplice cannot work with the image; `image` is then as it was.
+static bool pe_read_module(Image *image, HMODULE handle, Builder *error)
 {
-    os_wait_for_restarter();
+    u32 index = pe_modules.count;
+    Pe_Module loaded = {};
     const u8 *guid;
     const char *recorded;
-    if (!pe_image_open(&pe_program, GetModuleHandleW(nullptr)) || !pe_image_pdb(&pe_program, &guid, &recorded))
+    wchar_t wide[4096];
+    DWORD length = GetModuleFileNameW(handle, wide, 4096);
+    if (!length || length >= 4096 || !pe_image_open(&loaded.image, handle) || !pe_image_pdb(&loaded.image, &guid, &recorded))
     {
         builder_add(error, "The program has no debug information. Link it with /DEBUG:FULL.\n");
         return false;
     }
-    // The PDB's identifier alone does not tell two links apart: a linker that finds the PDB of an earlier link
-    // updates it and keeps the identifier. The count of updates and the time of the link do change.
-    u32 link[2] = {read_u32(guid + 16), pe_program.headers->FileHeader.TimeDateStamp};
-    u64 halves[2] = {14695981039346656037ull, 0x9e3779b97f4a7c15ull};
-    for (int h = 0; h < 2; h++)
-    {
-        for (int i = 0; i < 16; i++)
-            halves[h] = (halves[h] ^ guid[i]) * 1099511628211ull;
-        for (int i = 0; i < 8; i++)
-            halves[h] = (halves[h] ^ ((const u8 *)link)[i]) * 1099511628211ull;
-    }
-    snprintf(build_id, 33, "%016llx%016llx", (unsigned long long)halves[0], (unsigned long long)halves[1]);
+    char *plain = os_utf8(wide);
+    char *module_path = os_real_path(plain);
+    free(plain);
 
-    // The PDB is where the linker wrote it, or beside the executable if the program has been moved since.
+    // The PDB is where the linker wrote it, or beside the image if that has been moved since.
     char *path = os_real_path(recorded);
     if (!os_file_exists(path))
     {
         free(path);
-        char *executable = os_executable_path();
-        path = pe_with_suffix(executable, ".pdb");
-        free(executable);
+        path = pe_with_suffix(module_path, ".pdb");
     }
     Pdb pdb;
     if (!pdb_open(&pdb, path))
     {
         builder_printf(error, "Could not read the program's debug information from %s\n", path);
         free(path);
+        free(module_path);
         return false;
     }
     if (!pdb_matches(&pdb, guid))
@@ -683,19 +702,21 @@ static bool platform_read_program(Image *image, char *build_id, Builder *error)
         builder_printf(error, "%s is from another build of the program\n", path);
         pdb_close(&pdb);
         free(path);
+        free(module_path);
         return false;
     }
 
     Array<Pdb_Module> modules = {};
     u32 record_stream;
+    u32 first_symbol = image->symbols.count, first_unit = image->units.count, first_command = pe_commands.count;
     pdb_read_modules(&pdb, &pe_names, &modules, &record_stream);
     pdb_read_ids(&pdb);
-    bool looked_for_environment = false;
+    static bool looked_for_environment;
     for (u32 i = 0; i < modules.count; i++)
     {
         Pdb_Module *module = &modules[i];
         u32 first = image->symbols.count;
-        pdb_read_module(&pdb, &pe_program, &pe_names, module, (i32)image->units.count, &image->symbols);
+        pdb_read_module(&pdb, &loaded.image, &pe_names, module, index, (i32)image->units.count, &image->symbols);
         // Only a file that is still on disk can be reloaded. That leaves out the C runtime's own sources, which
         // are in every program's PDB.
         char *source = nullptr;
@@ -717,6 +738,7 @@ static bool platform_read_program(Image *image, char *build_id, Builder *error)
         Image_Unit *unit = array_add(&image->units);
         unit->source = source;
         unit->object = path_join(module->folder, module->object);
+        unit->module = index;
         if (module->compiler && module->arguments)
             pe_add_command(module, unit->source, unit->object);
         if (module->compiler && pe_name_is(module->compiler, "cl.exe") && !looked_for_environment)
@@ -725,16 +747,76 @@ static bool platform_read_program(Image *image, char *build_id, Builder *error)
             pe_find_compiler_environment(module->compiler);
         }
     }
-    // The stream of public symbols is never freed: the names stay in it.
-    pdb_read_publics(&pdb, &pe_program, record_stream, &image->symbols);
     array_free(&modules);
-    pdb_close(&pdb);
-    pe_program_pdb = path;
-    if (!image->units.count)
+    if (image->units.count == first_unit)
     {
         builder_add(error, "The program's debug information names no source files. Compile with /Zi or /Z7 and link with "
                            "/DEBUG:FULL.\n");
+        image->symbols.count = first_symbol;
+        pe_commands.count = first_command;
+        pdb_close(&pdb);
+        free(path);
+        free(module_path);
         return false;
+    }
+    // The stream of public symbols is never freed: the names stay in it.
+    Symbol_Table exports = {};
+    pe_image_exports(&loaded.image, &exports);
+    pdb_read_publics(&pdb, &loaded.image, record_stream, &image->symbols, index, &exports);
+    symbol_table_free(&exports);
+    pdb_close(&pdb);
+
+    Image_Module *out = array_add(&image->modules);
+    out->path = module_path;
+    // The PDB's identifier alone does not tell two links apart: a linker that finds the PDB of an earlier link
+    // updates it and keeps the identifier. The count of updates and the time of the link do change.
+    u32 link[2] = {read_u32(guid + 16), loaded.image.headers->FileHeader.TimeDateStamp};
+    u64 halves[2] = {14695981039346656037ull, 0x9e3779b97f4a7c15ull};
+    for (int h = 0; h < 2; h++)
+    {
+        for (int i = 0; i < 16; i++)
+            halves[h] = (halves[h] ^ guid[i]) * 1099511628211ull;
+        for (int i = 0; i < 8; i++)
+            halves[h] = (halves[h] ^ ((const u8 *)link)[i]) * 1099511628211ull;
+    }
+    snprintf(out->build_id, sizeof(out->build_id), "%016llx%016llx", (unsigned long long)halves[0], (unsigned long long)halves[1]);
+    if (index == 0)
+        pe_program_pdb = path;
+    else
+        free(path);
+    array_push(&pe_modules, loaded);
+    return true;
+}
+
+// Windows' own DLLs are never patched.
+static bool pe_module_is_system(HMODULE handle)
+{
+    wchar_t path[4096], windows[MAX_PATH];
+    DWORD length = GetModuleFileNameW(handle, path, 4096);
+    UINT windows_length = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (!length || length >= 4096)
+        return true;
+    return windows_length && windows_length < MAX_PATH && _wcsnicmp(path, windows, windows_length) == 0;
+}
+
+// Reads the running program: the executable, then every DLL loaded with it that has debug information naming
+// source files on this machine.
+static bool platform_read_program(Image *image, Builder *error)
+{
+    os_wait_for_restarter();
+    HMODULE program = GetModuleHandleW(nullptr);
+    if (!pe_read_module(image, program, error))
+        return false;
+    static HMODULE handles[4096];
+    DWORD bytes = 0;
+    if (K32EnumProcessModules(GetCurrentProcess(), handles, sizeof(handles), &bytes))
+    {
+        Builder reason = {}; // A DLL hotsplice cannot work with is left alone without a word.
+        u32 count = bytes / sizeof(HMODULE);
+        for (u32 i = 0; i < count && i < 4096; i++)
+            if (handles[i] != program && !pe_module_is_system(handles[i]))
+                pe_read_module(image, handles[i], &reason);
+        builder_free(&reason);
     }
     return true;
 }
@@ -1069,26 +1151,47 @@ static void pe_collect_names(const Coff *coff, Pe_Names *names, Symbol_Table *de
     }
 }
 
-// Picks where the next patch is loaded: below the program and below every earlier patch. Code and data in a patch
-// reach the program with 32-bit distances, so a patch must sit within 2 GB of it. And the tables Windows uses to
-// unwind the stack hold addresses as 32-bit offsets up from the start of the patch, so what they refer to in the
-// program or an earlier patch must lie above. Returns 0 if there is no room.
-static u64 pe_choose_base(u64 size)
+struct Pe_Range
 {
-    u64 top = pe_lowest_patch ? pe_lowest_patch : pe_program.base;
+    u64 start, end;
+};
+
+// Address ranges handed to patches. A patch is loaded a moment after it is linked, and until then nothing in the
+// process shows that its range is spoken for.
+static Array<Pe_Range> pe_given;
+
+// Picks where the next patch for a module is loaded: below the module and below every earlier patch for it. Code and
+// data in a patch reach the module with 32-bit distances, so a patch must sit within 2 GB of it. And the tables
+// Windows uses to unwind the stack hold addresses as 32-bit offsets up from the start of the patch, so what they
+// refer to in the module or an earlier patch must lie above. Returns 0 if there is no room.
+static u64 pe_choose_base(u32 module, u64 size)
+{
+    Pe_Module *target = &pe_modules[module];
+    u64 top = target->lowest_patch ? target->lowest_patch : target->image.base;
     u64 reach = 0x70000000ull;
-    u64 limit = pe_program.base + pe_program.size > reach ? pe_program.base + pe_program.size - reach : 0x10000;
+    u64 image_end = target->image.base + target->image.size;
+    u64 limit = image_end > reach ? image_end - reach : 0x10000;
     size = (size + 0xffff) & ~0xffffull;
     u64 base = top > size ? (top - size) & ~0xffffull : 0;
     while (base > limit)
     {
+        const Pe_Range *given = nullptr;
+        for (u32 i = 0; i < pe_given.count && !given; i++)
+            if (pe_given.data[i].start < base + size && pe_given.data[i].end > base)
+                given = &pe_given.data[i];
+        if (given)
+        {
+            base = given->start > size ? (given->start - size) & ~0xffffull : 0;
+            continue;
+        }
         MEMORY_BASIC_INFORMATION info;
         if (!VirtualQuery((void *)base, &info, sizeof(info)))
             break;
         u64 region = (u64)info.BaseAddress, region_end = region + info.RegionSize;
         if (info.State == MEM_FREE && region_end >= base + size)
         {
-            pe_lowest_patch = base;
+            target->lowest_patch = base;
+            array_push(&pe_given, Pe_Range{base, base + size});
             return base;
         }
         // Something is in the way: try right below it.
@@ -1099,7 +1202,8 @@ static u64 pe_choose_base(u64 size)
 }
 
 // The command that links patch objects into a DLL. It also writes the stub the patch is linked with.
-static void platform_link_command(const Command *command, const Patch_Unit *units, u32 unit_count, const char *library, Array<char *> *out)
+static void platform_link_command(const Command *command, u32 module, const Patch_Unit *units, u32 unit_count, const char *library,
+                                  Array<char *> *out)
 {
     Pe_Names names = {};
     Symbol_Table defined = {};
@@ -1156,7 +1260,7 @@ static void platform_link_command(const Command *command, const Patch_Unit *unit
     Builder options = {};
     builder_printf(&options, "/NOLOGO /DLL /NOENTRY /NODEFAULTLIB /MACHINE:X64 /INCREMENTAL:NO /MANIFEST:NO /NOIMPLIB /NOEXP\r\n");
     builder_printf(&options, "/DEBUG:FULL /OPT:NOREF /OPT:NOICF /FUNCTIONPADMIN:16 /DYNAMICBASE:NO /IGNORE:4210\r\n");
-    u64 base = pe_choose_base(size * 2 + 0x100000);
+    u64 base = pe_choose_base(module, size * 2 + 0x100000);
     if (base)
         builder_printf(&options, "/BASE:0x%llx\r\n", (unsigned long long)base);
     builder_printf(&options, "\"/OUT:%s\"\r\n\"/PDB:%s\"\r\n", library, pdb);
@@ -1217,6 +1321,7 @@ struct Pe_Object
 
 struct Pe_Patch
 {
+    u32 module; // The module of the program the patch is for.
     Pe_Image image;
     Array<Pe_Object> objects;
     Array<Image_Symbol> public_list;
@@ -1264,7 +1369,7 @@ static bool pe_patch_read(Pe_Patch *patch, const char *library, const Patch_Unit
     Array<Pdb_Module> modules = {};
     u32 record_stream;
     pdb_read_modules(&pdb, &patch->names, &modules, &record_stream);
-    patch->public_records = pdb_read_publics(&pdb, &patch->image, record_stream, &patch->public_list);
+    patch->public_records = pdb_read_publics(&pdb, &patch->image, record_stream, &patch->public_list, patch->module, nullptr);
     for (u32 i = 0; i < patch->public_list.count; i++)
         symbol_add(&patch->publics, UNIT_GLOBAL, patch->public_list[i].name, SYMBOL_CONST, patch->public_list[i].address);
 
@@ -1297,7 +1402,7 @@ static bool pe_patch_read(Pe_Patch *patch, const char *library, const Patch_Unit
         char *wanted = os_real_path(object->path);
         for (u32 m = 0; m < modules.count; m++)
             if (str_eq(listed[m], wanted))
-                pdb_read_module(&pdb, &patch->image, &patch->names, &modules[m], object->unit, &object->locals);
+                pdb_read_module(&pdb, &patch->image, &patch->names, &modules[m], patch->module, object->unit, &object->locals);
         free(wanted);
         qsort(object->locals.data, object->locals.count, sizeof(Image_Symbol), pe_symbol_compare);
     }
@@ -1334,46 +1439,69 @@ static bool pe_patch_read(Pe_Patch *patch, const char *library, const Patch_Unit
     return ok;
 }
 
-// Looks for a function or variable in the DLLs the program was linked against.
-static u64 pe_find_export(const char *name)
+// Looks for a function or variable in the DLLs an image was linked against.
+static u64 pe_find_import(const Pe_Image *image, const char *name)
 {
-    const IMAGE_DATA_DIRECTORY *directory = &pe_program.headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (directory->Size)
+    const IMAGE_DATA_DIRECTORY *directory = &image->headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!directory->Size)
+        return 0;
+    const IMAGE_IMPORT_DESCRIPTOR *import = (const IMAGE_IMPORT_DESCRIPTOR *)(image->base + directory->VirtualAddress);
+    for (; import->Name; import++)
     {
-        const IMAGE_IMPORT_DESCRIPTOR *import = (const IMAGE_IMPORT_DESCRIPTOR *)(pe_program.base + directory->VirtualAddress);
-        for (; import->Name; import++)
-        {
-            HMODULE module = GetModuleHandleA((const char *)(pe_program.base + import->Name));
-            void *found = module ? (void *)GetProcAddress(module, name) : nullptr;
-            if (found)
-                return (u64)found;
-        }
+        HMODULE module = GetModuleHandleA((const char *)(image->base + import->Name));
+        void *found = module ? (void *)GetProcAddress(module, name) : nullptr;
+        if (found)
+            return (u64)found;
     }
-    // The routine that grows the stack for a function with large locals is part of every program's C runtime
-    // library, but only linked in when some function needs it. Windows has an identical one.
-    if (str_eq(name, "__chkstk"))
-        return (u64)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
     return 0;
 }
 
-// Handles a symbol that neither the program nor the patch defines: finds it in a DLL and puts its address into the
-// stub's slot for it. References to the symbol stay as the linker made them, aimed at the stub.
-static bool pe_fill_stub(Pe_Patch *patch, const char *name)
+// Looks for a function or variable in the DLLs the program was linked against: first those of the module being
+// patched, then those of the others.
+static u64 pe_find_export(u32 module, const char *name)
+{
+    u64 found = pe_find_import(&pe_modules[module].image, name);
+    for (u32 m = 0; m < pe_modules.count && !found; m++)
+        if (m != module)
+            found = pe_find_import(&pe_modules[m].image, name);
+    // The routine that grows the stack for a function with large locals is part of every program's C runtime
+    // library, but only linked in when some function needs it. Windows has an identical one.
+    if (!found && str_eq(name, "__chkstk"))
+        found = (u64)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
+    return found;
+}
+
+// Puts an address into the stub's slot for a name. References to the name stay as the linker made them, aimed at the
+// stub. Returns false if the stub has no entry for the name.
+static bool pe_set_stub(Pe_Patch *patch, const char *name, u64 address)
 {
     Symbol *stub = symbol_find(&patch->publics, UNIT_GLOBAL, name);
     if (!stub)
+        return false;
+    Code_Write write = {str_starts(name, "__imp_") ? stub->address : stub->address + 8, 8, {}};
+    memcpy(write.bytes, &address, 8);
+    array_push(&patch->writes, write);
+    return true;
+}
+
+// Handles a symbol that the module being patched does not have and the patch does not define: finds it in another
+// module or in a DLL and puts its address into the stub's slot for it.
+static bool pe_fill_stub(Pe_Patch *patch, const char *name)
+{
+    if (!symbol_find(&patch->publics, UNIT_GLOBAL, name))
         return true;
     bool pointer = str_starts(name, "__imp_");
     u64 address = 0;
     if (pointer)
     {
-        // The program may have the function itself where the object expected to import it.
-        Symbol *function = program_find(0, true, name + 6);
-        if (function && function->kind == SYMBOL_FUNCTION)
-            address = symbol_address(function);
+        // The program may have the thing itself where the object expected to import it: in the module being
+        // patched, or exported by another one whose patch added it.
+        Symbol *real = program_find_global(patch->module, name + 6);
+        if (real)
+            address = symbol_address(real);
     }
     if (!address)
-        address = pe_find_export(pointer ? name + 6 : name);
+        address = pe_find_export(patch->module, pointer ? name + 6 : name);
     if (!address)
     {
         builder_printf(patch->error, "Undefined symbol %s: it is not in the program and not in a DLL the program was linked with. "
@@ -1381,10 +1509,7 @@ static bool pe_fill_stub(Pe_Patch *patch, const char *name)
                        name);
         return false;
     }
-    Code_Write write = {pointer ? stub->address : stub->address + 8, 8, {}};
-    memcpy(write.bytes, &address, 8);
-    array_push(&patch->writes, write);
-    return true;
+    return pe_set_stub(patch, name, address);
 }
 
 // Decides what a reference to one of an object's symbols must point at. `target` receives the address in the running
@@ -1404,13 +1529,13 @@ static bool pe_target(Pe_Patch *patch, const Pe_Object *object, const Coff_Symbo
             return true;
         Symbol *known = nullptr;
         if (external)
-            known = program_find(object->unit, true, name);
+            known = program_find(patch->module, object->unit, true, name);
         else if (object->landed[symbol->section])
         {
             // A file-local variable goes by its source name, which the patch's PDB has for the address.
             const Image_Symbol *local = pe_local_at(object, object->landed[symbol->section] + symbol->value);
             if (local)
-                known = program_find(object->unit, false, local->name);
+                known = program_find(patch->module, object->unit, false, local->name);
         }
         if (known && known->kind == SYMBOL_MUTABLE)
             *target = known->address;
@@ -1421,7 +1546,7 @@ static bool pe_target(Pe_Patch *patch, const Pe_Object *object, const Coff_Symbo
         return true;
 
     // Defined outside this object.
-    Symbol *known = program_find(object->unit, true, name);
+    Symbol *known = program_find(patch->module, object->unit, true, name);
     Symbol *own = symbol_find(&patch->defined, UNIT_GLOBAL, name);
     if (own)
     {
@@ -1433,6 +1558,10 @@ static bool pe_target(Pe_Patch *patch, const Pe_Object *object, const Coff_Symbo
     }
     if (known)
     {
+        // A function of another module can be more than 2 GB away, so it is called through the stub.
+        bool elsewhere = !symbol_find(&program_symbols, module_scope(patch->module), name);
+        if (elsewhere && known->kind == SYMBOL_FUNCTION && pe_set_stub(patch, name, symbol_address(known)))
+            return true;
         *target = symbol_address(known);
         return true;
     }
@@ -1483,13 +1612,14 @@ static bool pe_aim(Pe_Patch *patch, const Pe_Object *object, const IMAGE_SECTION
     }
     else if (type == IMAGE_REL_AMD64_SECREL)
     {
-        // A thread-local variable is reached by its offset inside the program's block of them.
-        if (target < pe_program.tls_start || target >= pe_program.tls_end)
+        // A thread-local variable is reached by its offset inside its module's block of them.
+        const Pe_Image *owner = &pe_modules[patch->module].image;
+        if (target < owner->tls_start || target >= owner->tls_end)
         {
             builder_printf(patch->error, "%s is thread-local in the new code but not in the program\n", name);
             return false;
         }
-        u32 offset = (u32)((i64)(target - pe_program.tls_start) + addend);
+        u32 offset = (u32)((i64)(target - owner->tls_start) + addend);
         memcpy(write.bytes, &offset, 4);
     }
     else if (type == IMAGE_REL_AMD64_ABSOLUTE)
@@ -1528,8 +1658,8 @@ static bool pe_fix_object(Pe_Patch *patch, const Pe_Object *object)
                 return false;
             if (!target)
             {
-                // A thread-local variable lives in a block Windows sets up per thread from the program's own
-                // list, made when the program was linked. A patch cannot add to that list.
+                // A thread-local variable lives in a block Windows sets up per thread from the module's own
+                // list, made when the module was linked. A patch cannot add to that list.
                 if (relocation->Type == IMAGE_REL_AMD64_SECREL)
                 {
                     builder_printf(patch->error, "%s is a new thread-local variable. Build and restart the program to add one.\n", name);
@@ -1544,9 +1674,37 @@ static bool pe_fix_object(Pe_Patch *patch, const Pe_Object *object)
     return true;
 }
 
+// Notes the names an object asks the linker to export, as "/EXPORT:name" in its notes to the linker. That is what
+// __declspec(dllexport) turns into.
+static void coff_exports(const Coff *coff, Pe_Names *names, Symbol_Table *exports)
+{
+    for (u32 s = 0; s < coff->section_count; s++)
+    {
+        const IMAGE_SECTION_HEADER *section = &coff->sections[s];
+        if (memcmp(section->Name, ".drectve", 8) != 0 || (u64)section->PointerToRawData + section->SizeOfRawData > coff->size)
+            continue;
+        const char *text = (const char *)coff->data + section->PointerToRawData, *end = text + section->SizeOfRawData;
+        for (const char *c = text; c + 8 < end; c++)
+        {
+            if ((*c != '/' && *c != '-') || _strnicmp(c + 1, "export:", 7) != 0)
+                continue;
+            const char *start = c + 8, *stop = start;
+            while (stop < end && *stop != ' ' && *stop != '"' && *stop != ',' && *stop)
+                stop++;
+            char *name = str_copy_n(start, (size_t)(stop - start));
+            symbol_add(exports, 0, pe_keep(names, name), SYMBOL_CONST, 0);
+            free(name);
+        }
+    }
+}
+
 // Lists what the patch's objects define, for the core to record and to redirect old functions to.
 static void pe_patch_list(const Pe_Patch *patch, Image *image)
 {
+    Pe_Names export_names = {};
+    Symbol_Table exports = {};
+    for (u32 o = 0; o < patch->objects.count; o++)
+        coff_exports(&patch->objects.data[o].coff, &export_names, &exports);
     for (u32 o = 0; o < patch->objects.count; o++)
     {
         const Pe_Object *object = &patch->objects.data[o];
@@ -1585,6 +1743,7 @@ static void pe_patch_list(const Pe_Patch *patch, Image *image)
             {
                 found.name = pe_keep(&pe_names, name);
                 found.global = true;
+                found.exported = symbol_find(&exports, 0, name) != nullptr;
             }
             else if (symbol.storage == IMAGE_SYM_CLASS_STATIC)
             {
@@ -1597,7 +1756,7 @@ static void pe_patch_list(const Pe_Patch *patch, Image *image)
                 if (found.kind == SYMBOL_FUNCTION)
                 {
                     char *second = str_printf("%s#2", local->name);
-                    bool shared = strchr(local->name, '#') || symbol_find(&local_names, 0, second) || program_find(object->unit, false, second);
+                    bool shared = strchr(local->name, '#') || symbol_find(&local_names, 0, second) || program_find(patch->module, object->unit, false, second);
                     free(second);
                     if (shared)
                         continue;
@@ -1611,22 +1770,26 @@ static void pe_patch_list(const Pe_Patch *patch, Image *image)
         }
         symbol_table_free(&local_names);
     }
+    symbol_table_free(&exports);
+    pe_names_free(&export_names);
 }
 
-// Loads a patch library and connects it to the running program. On success `image` lists what the patch defines,
-// with units numbered as in `units`.
-static bool platform_apply_patch(const char *library, const Patch_Unit *units, u32 unit_count, Image *image, Builder *error)
+// Loads a patch library for `module` and connects it to the running program. On success `image` lists what the
+// patch defines, with units numbered as in `units`.
+static bool platform_apply_patch(u32 module, const char *library, const Patch_Unit *units, u32 unit_count, Image *image, Builder *error)
 {
-    HMODULE module = (HMODULE)os_load_library(library, error);
-    if (!module)
+    HMODULE handle = (HMODULE)os_load_library(library, error);
+    if (!handle)
         return false;
     Pe_Patch patch = {};
+    patch.module = module;
     patch.error = error;
-    bool ok = pe_image_open(&patch.image, module);
-    if (ok && (patch.image.base + patch.image.size > pe_program.base || pe_program.base + pe_program.size - patch.image.base > 0x7ff00000ull))
+    const Pe_Image *target = &pe_modules[module].image;
+    bool ok = pe_image_open(&patch.image, handle);
+    if (ok && (patch.image.base + patch.image.size > target->base || target->base + target->size - patch.image.base > 0x7ff00000ull))
     {
-        builder_printf(error, "Windows loaded the patch at %p, which is not within reach below the program at %p\n",
-                       (void *)patch.image.base, (void *)pe_program.base);
+        builder_printf(error, "Windows loaded the patch at %p, which is not within reach below the module it is for at %p\n",
+                       (void *)patch.image.base, (void *)target->base);
         ok = false;
     }
     ok = ok && pe_patch_read(&patch, library, units, unit_count);
@@ -1655,6 +1818,6 @@ static bool platform_apply_patch(const char *library, const Patch_Unit *units, u
     free(patch.public_records);
     // Nothing in the program points into a patch that failed, so it can go again.
     if (!ok)
-        FreeLibrary(module);
+        FreeLibrary(handle);
     return ok;
 }

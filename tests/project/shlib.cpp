@@ -4,6 +4,7 @@
 
 static int calls = 900; // Files of the program have a variable with this name too. Each must keep its own.
 int shlib_state = 40;   // The program reads this directly.
+static thread_local int per_thread = 70;
 
 int shlib_value()
 {
@@ -17,3 +18,5 @@ int shlib_value()
 int shlib_calls() { return ++calls; }
 
 int shlib_inner_seen() { return shlib_inner_count; }
+
+int shlib_thread_local() { return ++per_thread; }

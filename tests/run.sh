@@ -185,11 +185,20 @@ echo "== Reloading only on request"
 start TEST_MANUAL=1
 expect "the program starts" "tick compute=5 "
 edit logic.cpp "return 5;" "return 6;"
+# A function the library did not have, which the program calls from the same reload.
+edit shlib.h "SHLIB_API int shlib_inner_seen();" "SHLIB_API int shlib_inner_seen();
+SHLIB_API int shlib_added();"
+edit shlib.cpp "int shlib_calls() { return ++calls; }" "int shlib_calls() { return ++calls; }
+int shlib_added() { return 3000; }"
+edit uses.cpp "return 200 *" "return shlib_added() + 200 *"
 sleep 2
 never "nothing reloads until asked" "tick compute=6 "
+mark=$(wc -l < "$log")
 touch "$work/build/reload_now"
-expect "hotsplice_reload_now() builds and applies before it returns" "^reload_now=1"
-expect "the change is in place" "tick compute=6 "
+expect "hotsplice_reload_now() builds and applies before it returns" "^reload_now=1" 30 $mark
+expect "the change is in place" "tick compute=6 " 30 $mark
+expect "the program calls a function the same reload added to the library" " shlib=23 uses=3223$" 30 $mark
+never "no variable lost its value" " back=[1-9]"
 stop
 
 if [ $failures -eq 0 ]; then echo "All checks passed"; else echo "$failures check(s) failed. Log: $log"; fi

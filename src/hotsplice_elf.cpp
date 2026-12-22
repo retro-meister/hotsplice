@@ -70,6 +70,8 @@ static const char *elf_section_name(const Elf *elf, u32 section)
 // Every section of a patch object that holds references gets a symbol with this prefix at its start. After
 // linking, the symbol says where the section ended up. See platform_prepare_object().
 static const char *const ELF_MARKER_PREFIX = "hotsplice.at.";
+// The name of the slot a stand-in jumps through, for a symbol nothing had yet when the patch was linked.
+static const char *const ELF_LATE_PREFIX = "hotsplice.late.";
 
 // The marker's name for one section of one object file. The path keeps names from different objects apart.
 static char *elf_marker_name(const char *object_path, u32 section)
@@ -282,10 +284,11 @@ static int elf_collect_module(struct dl_phdr_info *info, size_t, void *)
         }
         else if (info->dlpi_tls_data)
         {
-            // A library loaded with the program has its block at the same distance from the thread pointer in every
-            // thread. The loader says where this thread's block is.
+            // A library loaded with the program has its block at the same distance below the thread pointer in
+            // every thread. The loader says where this thread's block is. A library loaded later has its blocks
+            // anywhere, and its thread-local variables are left alone.
             module.tls_bias = (i64)(u64)info->dlpi_tls_data - (i64)elf_thread_pointer();
-            module.has_tls = true;
+            module.has_tls = module.tls_bias < 0 && module.tls_bias > -(i64)(64 << 20);
         }
     }
     array_push(&elf_modules, module);
@@ -731,7 +734,16 @@ static void platform_link_command(const Command *command, u32 module, const Patc
                                    "    .zero 8\n",
                                    kind == ELF_EXTERNAL_THREAD_LOCAL ? ".tbss.hotsplice,\"awT\",@nobits" : "hotsplice_data,\"aw\",@nobits", name, name,
                                    name, kind == ELF_EXTERNAL_THREAD_LOCAL ? "@tls_object" : "@object", name);
-                // Anything still missing is left for the linker to report by name.
+                else if (ELF64_ST_TYPE(symbol->st_info) != STT_TLS && ELF64_ST_BIND(symbol->st_info) == STB_GLOBAL)
+                    // Nothing has it yet. Another module's patch from the same reload may bring it, and that one
+                    // is loaded first, so the address is filled in when this patch is loaded.
+                    builder_printf(&stubs,
+                                   "    .section hotsplice_stubs,\"ax\",@progbits\n    .p2align 4\n    .hidden \"%s\"\n    .globl \"%s\"\n    .type \"%s\", @function\n\"%s\":\n"
+                                   "    jmp *\"%s%s\"(%%rip)\n    .hidden \"%s%s\"\n    .globl \"%s%s\"\n\"%s%s\":\n    .quad 0\n",
+                                   name, name, name, name, ELF_LATE_PREFIX, name, ELF_LATE_PREFIX, name, ELF_LATE_PREFIX, name, ELF_LATE_PREFIX,
+                                   name);
+                // A thread-local variable that is still missing is left for the linker to report by name, and a weak
+                // symbol may be missing.
             }
             elf_close(&object);
         }
@@ -858,9 +870,12 @@ static bool elf_fix_object(u32 module, const Elf *object, const char *object_pat
             bool relative = type == R_X86_64_PC32 || type == R_X86_64_PLT32;
             bool through_slot = type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX || type == R_X86_64_REX_GOTPCRELX;
             bool pointer = type == R_X86_64_64;
-            bool thread_offset = type == R_X86_64_TPOFF32;
+            bool thread_offset = type == R_X86_64_TPOFF32 || type == R_X86_64_DTPOFF32;
             bool thread_slot = type == R_X86_64_GOTTPOFF;
-            if (!relative && !through_slot && !pointer && !thread_offset && !thread_slot)
+            // Code of a shared library calls a function to get a thread-local variable's address. Linked into a
+            // patch, the call has become "thread pointer plus offset", with the offset 8 bytes further on.
+            bool thread_call = type == R_X86_64_TLSGD;
+            if (!relative && !through_slot && !pointer && !thread_offset && !thread_slot && !thread_call)
                 continue;
             if (ELF64_R_SYM(reloc->r_info) >= object->symbol_count)
                 continue;
@@ -943,8 +958,8 @@ static bool elf_fix_object(u32 module, const Elf *object, const char *object_pat
             }
             else
             {
-                Code_Write write = {site, 4, {}};
-                i32 value = (i32)((i64)real + reloc->r_addend);
+                Code_Write write = {thread_call ? site + 8 : site, 4, {}};
+                i32 value = (i32)((i64)real + reloc->r_addend + (thread_call ? 4 : 0));
                 memcpy(write.bytes, &value, 4);
                 array_push(code, write);
             }
@@ -1002,12 +1017,34 @@ static bool platform_apply_patch(u32 module, const char *library, const Patch_Un
     // List what the patch defines. Thread-local variables it adds are left out: only ones the program already
     // had are supported, and those are re-aimed below.
     Symbol_Table patch = {}, markers = {};
+    Array<Code_Write> code = {};
     for (u32 i = 0; i < loaded.symbol_count && ok; i++)
     {
         const Elf64_Sym *symbol = &loaded.symbols[i];
         const char *symbol_name = loaded.strings + symbol->st_name;
         if (str_starts(symbol_name, ELF_MARKER_PREFIX) && symbol->st_shndx != SHN_UNDEF)
             symbol_add(&markers, 0, symbol_name, SYMBOL_CONST, symbol->st_value + bias);
+        if (str_starts(symbol_name, ELF_LATE_PREFIX) && symbol->st_shndx != SHN_UNDEF)
+        {
+            // A symbol nothing had when the patch was linked. By now a patch loaded before this one may.
+            const char *wanted = symbol_name + strlen(ELF_LATE_PREFIX);
+            u64 address = 0;
+            Elf_External_Kind kind = elf_find_external(module, wanted, false, &address);
+            if (kind == ELF_EXTERNAL_MISSING)
+            {
+                builder_printf(error, "Undefined symbol %s: it is not in the program and not in a library the program has loaded. "
+                                      "Build and restart the program to use it.\n",
+                               wanted);
+                ok = false;
+            }
+            else if (kind == ELF_EXTERNAL_FUNCTION)
+            {
+                Code_Write write = {symbol->st_value + bias, 8, {}};
+                memcpy(write.bytes, &address, 8);
+                array_push(&code, write);
+            }
+            continue;
+        }
         if (!elf_symbol_is_usable(&loaded, symbol) || ELF64_ST_TYPE(symbol->st_info) == STT_TLS)
             continue;
         // The stand-ins for the program's own functions and variables are not things the patch defines.
@@ -1029,7 +1066,6 @@ static bool platform_apply_patch(u32 module, const char *library, const Patch_Un
         symbol_add(&patch, global ? UNIT_GLOBAL : unit, out->name, out->kind, out->address);
     }
 
-    Array<Code_Write> code = {};
     for (u32 u = 0; u < unit_count && ok; u++)
         ok = elf_fix_object(module, &objects[u], units[u].object, units[u].unit, &patch, &markers, &code, error);
     if (ok && !os_write_code(code.data, code.count))
