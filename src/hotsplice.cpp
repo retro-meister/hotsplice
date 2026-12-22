@@ -525,6 +525,10 @@ static void commit_patch(Image *image, u32 module)
             continue;
         i32 unit = found->global ? module_scope(module) : found->unit;
         Symbol *known = symbol_find(&program_symbols, unit, found->name);
+        // A variable that this module shares with another one lives in the other. The patch's code was aimed at
+        // that instance, so the patch's own copy must not become the one later patches use.
+        if (!known && found->global && found->kind == SYMBOL_MUTABLE && program_find_global(module, found->name))
+            continue;
         if (!known)
         {
             symbol_add(&program_symbols, unit, found->name, found->kind, found->address)->exported = found->exported;

@@ -110,20 +110,22 @@ int main()
         }
 
         int compute = logic_compute(), calls = logic_calls(), local = logic_local(), per_thread = logic_thread_local();
+        // Each kind of variable counts in its own decimal digit of "back", so a failure says which kind it was.
         went_back += calls < last_calls || local < last_local || shared_total < last_total || per_thread < last_thread;
         last_calls = calls;
         last_local = local;
         last_total = shared_total;
         last_thread = per_thread;
         int helper = helper_calls();
-        went_back += (last_helper && helper != last_helper + 1) || helper < 500 || logic_constructed() != 142;
+        went_back += 10 * ((last_helper && helper != last_helper + 1) || helper < 500 || logic_constructed() != 142);
         last_helper = helper;
         int rich = rich_value(), rich_count = rich_calls();
-        went_back += last_rich && rich_count != last_rich + 1;
+        went_back += 100 * (last_rich && rich_count != last_rich + 1);
         last_rich = rich_count;
         // The shared library's variables: one static, one the program reads directly, one only the library can name.
         int shlib = shlib_value(), shlib_count = shlib_calls(), inner = shlib_inner_seen();
-        went_back += (last_shlib_calls && shlib_count != last_shlib_calls + 1) || shlib_count < 900 || shlib_state <= last_state || inner <= last_inner;
+        went_back += 1000 * ((last_shlib_calls && shlib_count != last_shlib_calls + 1) || shlib_count < 900);
+        went_back += 10000 * (shlib_state <= last_state) + 100000 * (inner <= last_inner);
         last_shlib_calls = shlib_count;
         last_state = shlib_state;
         last_inner = inner;

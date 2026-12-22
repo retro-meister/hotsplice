@@ -1,8 +1,8 @@
 // Linux: reading symbols from ELF files, linking a patch next to the program, and making a loaded patch use the
 // running program's functions and variables.
 //
-// A patch is linked as a position-independent executable at an address hotsplice picks, within 2 GB of the program,
-// and then loaded like a shared library. Everything the patch needs from outside is given a stand-in in a small
+// A patch is linked as a position-independent executable at an address hotsplice picks, within 2 GB of the module it
+// is for, and then loaded like a shared library. Everything the patch needs from outside is given a stand-in in a small
 // generated assembly file, so the linker sees no undefined symbols:
 //   - a function gets a stub that jumps to the real function, wherever it is;
 //   - a variable gets a placeholder, and every reference to it is re-aimed at the real variable after loading.
@@ -209,30 +209,87 @@ static i32 elf_match_group(const Elf *object, Elf_Groups *groups, bool *taken)
 
 // --- The running program ---
 
-static Elf elf_program;
-static Elf_Groups elf_program_groups;
-static u64 elf_program_bias;        // Added to addresses in the file to get addresses in memory.
-static u64 elf_program_start;       // Lowest address the program occupies.
-static u64 elf_program_tls_offset;  // A thread-local variable is at (thread pointer - this + its value in the file).
-
-static int elf_first_module(struct dl_phdr_info *info, size_t, void *)
+// One module of the running program: the executable, or a shared library that was loaded with it.
+struct Elf_Module
 {
-    elf_program_bias = info->dlpi_addr;
-    elf_program_start = ~0ull;
+    char *path;
+    Elf elf;
+    Elf_Groups groups;
+    u64 bias;     // Added to addresses in the file to get addresses in memory.
+    u64 start;    // The lowest address the module occupies, and the first one past it.
+    u64 end;
+    bool has_tls; // Its thread-local variables can be reached from the thread pointer.
+    i64 tls_bias; // A thread-local variable is at (thread pointer + this + its value in the file, which counts from
+                  // the start of the module's thread-local block).
+};
+
+static Array<Elf_Module> elf_modules; // The executable is first.
+
+static u64 elf_thread_pointer()
+{
+    u64 pointer;
+    __asm__("mov %%fs:0, %0" : "=r"(pointer));
+    return pointer;
+}
+
+// The system's own libraries are never patched, and reading their symbols would only slow the start.
+static bool elf_path_is_system(const char *path)
+{
+    return str_starts(path, "/usr/") || str_starts(path, "/lib/") || str_starts(path, "/lib64/") || str_starts(path, "/lib32/") ||
+           str_starts(path, "/nix/") || str_starts(path, "/snap/");
+}
+
+// Called by the loader for every loaded file, the program first. Keeps the ones that have a symbol table.
+static int elf_collect_module(struct dl_phdr_info *info, size_t, void *)
+{
+    bool is_program = elf_modules.count == 0;
+    char *path = is_program ? os_executable_path() : (info->dlpi_name && info->dlpi_name[0] == '/' ? os_real_path(info->dlpi_name) : nullptr);
+    Elf_Module module = {};
+    if (!path || (!is_program && elf_path_is_system(path)) || !elf_open(&module.elf, path))
+    {
+        free(path);
+        return is_program; // Without the program there is nothing to do, so stop there.
+    }
+    if (!module.elf.symbols)
+    {
+        elf_close(&module.elf);
+        free(path);
+        return is_program;
+    }
+    module.path = path;
+    module.bias = info->dlpi_addr;
+    module.start = ~0ull;
     for (int i = 0; i < info->dlpi_phnum; i++)
     {
         const ElfW(Phdr) *segment = &info->dlpi_phdr[i];
-        if (segment->p_type == PT_LOAD && info->dlpi_addr + segment->p_vaddr < elf_program_start)
-            elf_program_start = info->dlpi_addr + segment->p_vaddr;
-        if (segment->p_type == PT_TLS && segment->p_align)
+        if (segment->p_type == PT_LOAD)
+        {
+            u64 from = info->dlpi_addr + segment->p_vaddr;
+            if (from < module.start)
+                module.start = from;
+            if (from + segment->p_memsz > module.end)
+                module.end = from + segment->p_memsz;
+        }
+        if (segment->p_type != PT_TLS || !segment->p_align)
+            continue;
+        if (is_program)
         {
             // The same arithmetic the C library uses to place the program's thread-local block below the thread pointer.
             u64 first_byte = (0 - (segment->p_vaddr & (segment->p_align - 1))) & (segment->p_align - 1);
             u64 block = segment->p_memsz - first_byte + segment->p_align - 1;
-            elf_program_tls_offset = block / segment->p_align * segment->p_align + first_byte;
+            module.tls_bias = -(i64)(block / segment->p_align * segment->p_align + first_byte);
+            module.has_tls = true;
+        }
+        else if (info->dlpi_tls_data)
+        {
+            // A library loaded with the program has its block at the same distance from the thread pointer in every
+            // thread. The loader says where this thread's block is.
+            module.tls_bias = (i64)(u64)info->dlpi_tls_data - (i64)elf_thread_pointer();
+            module.has_tls = true;
         }
     }
-    return 1;
+    array_push(&elf_modules, module);
+    return 0;
 }
 
 // Names in a program's symbol table can carry a version, as in "stdout@GLIBC_2.2.5".
@@ -242,67 +299,113 @@ static const char *elf_plain_name(const char *name)
     return at ? str_copy_n(name, (size_t)(at - name)) : name;
 }
 
-// Lists the program's symbols. Units are not known yet: each file-local symbol carries its group number in `unit`
-// until elf_assign_units() has matched the groups to compile commands.
-static bool platform_read_program(Image *image, char *build_id, Builder *error)
+// 32 hex digits that change whenever the file is linked again.
+static void elf_build_id(const Elf *elf, const char *path, char *build_id)
 {
-    char *path = os_executable_path();
-    if (!path || !elf_open(&elf_program, path) || !elf_program.symbols)
+    for (u32 i = 0; i < elf->header->e_shnum; i++)
+    {
+        const Elf64_Shdr *section = &elf->sections[i];
+        if (section->sh_type != SHT_NOTE || !str_eq(elf_section_name(elf, i), ".note.gnu.build-id"))
+            continue;
+        memset(build_id, '0', 32);
+        build_id[32] = 0;
+        const Elf64_Nhdr *note = (const Elf64_Nhdr *)(elf->data + section->sh_offset);
+        const u8 *bytes = (const u8 *)(note + 1) + ((note->n_namesz + 3) & ~3u);
+        for (u32 b = 0; b < note->n_descsz && b < 16; b++)
+            snprintf(build_id + b * 2, 3, "%02x", bytes[b]);
+        return;
+    }
+    snprintf(build_id, 33, "%016llx%016llx", (unsigned long long)os_file_time(path), (unsigned long long)elf->size);
+}
+
+// Lists the symbols of every module. Units are not known yet: each file-local symbol carries its group number in
+// `unit` until elf_assign_units() has matched the groups to compile commands.
+static bool platform_read_program(Image *image, Builder *error)
+{
+    dl_iterate_phdr(elf_collect_module, nullptr);
+    if (!elf_modules.count)
     {
         builder_add(error, "The program has no symbol table. Do not strip it.\n");
         return false;
     }
-    dl_iterate_phdr(elf_first_module, nullptr);
-    elf_read_groups(&elf_program, &elf_program_groups);
 
-    for (u32 i = 0; i < elf_program.symbol_count; i++)
+    // When two modules export the same name, every module uses the definition of the one loaded first. That is
+    // also how a library's variable ends up living in the program, when the program's code addresses it directly.
+    Symbol_Table exported_before = {};
+    for (u32 m = 0; m < elf_modules.count; m++)
     {
-        const Elf64_Sym *symbol = &elf_program.symbols[i];
-        if (!elf_symbol_is_usable(&elf_program, symbol))
-            continue;
-        Image_Symbol *out = array_add(&image->symbols);
-        out->global = !elf_symbol_is_file_local(&elf_program, symbol);
-        out->name = out->global ? elf_plain_name(elf_program.strings + symbol->st_name) : elf_program.strings + symbol->st_name;
-        out->kind = elf_symbol_kind(&elf_program, symbol);
-        bool thread_local_symbol = ELF64_ST_TYPE(symbol->st_info) == STT_TLS;
-        out->address = thread_local_symbol ? symbol->st_value - elf_program_tls_offset : symbol->st_value + elf_program_bias;
-        out->unit = elf_program_groups.group_of[i];
-    }
+        Elf_Module *module = &elf_modules[m];
+        const Elf *elf = &module->elf;
+        elf_read_groups(elf, &module->groups);
+        Image_Module *out_module = array_add(&image->modules);
+        out_module->path = str_copy(module->path);
+        elf_build_id(elf, module->path, out_module->build_id);
 
-    // The build id changes whenever the program is linked again.
-    memset(build_id, '0', 32);
-    build_id[32] = 0;
-    bool has_id = false;
-    for (u32 i = 0; i < elf_program.header->e_shnum && !has_id; i++)
-    {
-        const Elf64_Shdr *section = &elf_program.sections[i];
-        if (section->sh_type != SHT_NOTE || !str_eq(elf_section_name(&elf_program, i), ".note.gnu.build-id"))
-            continue;
-        const Elf64_Nhdr *note = (const Elf64_Nhdr *)(elf_program.data + section->sh_offset);
-        const u8 *bytes = (const u8 *)(note + 1) + ((note->n_namesz + 3) & ~3u);
-        for (u32 b = 0; b < note->n_descsz && b < 16; b++)
-            snprintf(build_id + b * 2, 3, "%02x", bytes[b]);
-        has_id = true;
+        Symbol_Table exports = {};
+        for (u32 i = 0; i < elf->header->e_shnum; i++)
+        {
+            const Elf64_Shdr *section = &elf->sections[i];
+            if (section->sh_type != SHT_DYNSYM)
+                continue;
+            const Elf64_Sym *symbols = (const Elf64_Sym *)(elf->data + section->sh_offset);
+            const char *strings = (const char *)elf->data + elf->sections[section->sh_link].sh_offset;
+            for (u32 d = 0; d < section->sh_size / sizeof(Elf64_Sym); d++)
+                if (symbols[d].st_shndx != SHN_UNDEF && ELF64_ST_BIND(symbols[d].st_info) != STB_LOCAL && strings[symbols[d].st_name])
+                    symbol_add(&exports, 0, strings + symbols[d].st_name, SYMBOL_CONST, 0);
+        }
+
+        for (u32 i = 0; i < elf->symbol_count; i++)
+        {
+            const Elf64_Sym *symbol = &elf->symbols[i];
+            if (!elf_symbol_is_usable(elf, symbol))
+                continue;
+            bool thread_local_symbol = ELF64_ST_TYPE(symbol->st_info) == STT_TLS;
+            if (thread_local_symbol && !module->has_tls)
+                continue;
+            bool global = !elf_symbol_is_file_local(elf, symbol);
+            const char *name = global ? elf_plain_name(elf->strings + symbol->st_name) : elf->strings + symbol->st_name;
+            bool exported = global && ELF64_ST_BIND(symbol->st_info) != STB_LOCAL && symbol_find(&exports, 0, name);
+            if (exported && symbol_find(&exported_before, 0, name))
+                continue;
+            Image_Symbol *out = array_add(&image->symbols);
+            out->global = global;
+            out->exported = exported;
+            out->module = m;
+            out->name = name;
+            out->kind = elf_symbol_kind(elf, symbol);
+            out->address = thread_local_symbol ? (u64)((i64)symbol->st_value + module->tls_bias) : symbol->st_value + module->bias;
+            out->unit = module->groups.group_of[i];
+        }
+        for (u32 i = 0; i < exports.symbols.count; i++)
+            symbol_add(&exported_before, 0, exports.symbols[i].name, SYMBOL_CONST, 0);
+        symbol_table_free(&exports);
     }
-    if (!has_id)
-        snprintf(build_id, 33, "%016llx%016llx", (unsigned long long)os_file_time(path), (unsigned long long)elf_program.size);
-    free(path);
+    symbol_table_free(&exported_before);
     return true;
 }
 
-// Works out which compile command produced which part of the program, by matching each command's object file
-// against the program's symbol groups. Fills `image->units` and gives every file-local symbol its unit.
+// Works out which compile command produced which part of which module, by matching each command's object file
+// against the modules' symbol groups. Fills `image->units` and gives every file-local symbol its unit. An object
+// that is linked into two modules becomes two units.
 static void elf_assign_units(Image *image, Array<Command> *commands)
 {
-    Symbol_Table globals = {};
+    u32 module_count = elf_modules.count;
+    Symbol_Table globals = {}; // The functions each module defines, filed under the module's number.
     for (u32 i = 0; i < image->symbols.count; i++)
         if (image->symbols[i].global)
-            symbol_add(&globals, 0, image->symbols[i].name, SYMBOL_CONST, 0);
-    u32 group_count = elf_program_groups.files.count;
-    bool *taken = (bool *)mem_alloc(group_count + 1);
-    i32 *unit_of_group = (i32 *)mem_alloc(sizeof(i32) * (group_count + 1));
-    for (u32 g = 0; g < group_count; g++)
-        unit_of_group[g] = -1;
+            symbol_add(&globals, (i32)image->symbols[i].module, image->symbols[i].name, SYMBOL_CONST, 0);
+    bool **taken = (bool **)mem_alloc(sizeof(bool *) * module_count);
+    i32 **unit_of_group = (i32 **)mem_alloc(sizeof(i32 *) * module_count);
+    for (u32 m = 0; m < module_count; m++)
+    {
+        u32 group_count = elf_modules[m].groups.files.count;
+        taken[m] = (bool *)mem_alloc(group_count + 1);
+        unit_of_group[m] = (i32 *)mem_alloc(sizeof(i32) * (group_count + 1));
+        for (u32 g = 0; g < group_count; g++)
+            unit_of_group[m][g] = -1;
+    }
+    i32 *group_in = (i32 *)mem_alloc(sizeof(i32) * module_count);
+    u32 *globals_in = (u32 *)mem_alloc(sizeof(u32) * module_count);
     Symbol_Table seen_outputs = {};
 
     for (u32 c = 0; c < commands->count; c++)
@@ -319,36 +422,61 @@ static void elf_assign_units(Image *image, Array<Command> *commands)
             elf_close(&object);
             continue;
         }
-        i32 group = elf_match_group(&object, &elf_program_groups, taken);
-        // An object without local symbols has no group; it is part of the program if the program has its globals.
-        bool member = group >= 0;
-        for (u32 i = 0; i < object.symbol_count && !member; i++)
+        // The modules whose symbol groups include this object's local symbols have it.
+        bool any_group = false;
+        for (u32 m = 0; m < module_count; m++)
         {
-            const Elf64_Sym *symbol = &object.symbols[i];
-            if (ELF64_ST_BIND(symbol->st_info) == STB_GLOBAL && ELF64_ST_TYPE(symbol->st_info) == STT_FUNC &&
-                elf_symbol_is_usable(&object, symbol))
-                member = symbol_find(&globals, 0, object.strings + symbol->st_name) != nullptr;
+            group_in[m] = elf_match_group(&object, &elf_modules[m].groups, taken[m]);
+            any_group = any_group || group_in[m] >= 0;
+        }
+        // An object without local symbols has no group. It is part of the modules that define the most of its
+        // global functions: two modules can each have a function of the same name, so one match is not enough.
+        u32 most = 0;
+        for (u32 m = 0; m < module_count && !any_group; m++)
+        {
+            globals_in[m] = 0;
+            for (u32 i = 0; i < object.symbol_count; i++)
+            {
+                const Elf64_Sym *symbol = &object.symbols[i];
+                if (ELF64_ST_BIND(symbol->st_info) == STB_GLOBAL && ELF64_ST_TYPE(symbol->st_info) == STT_FUNC &&
+                    elf_symbol_is_usable(&object, symbol))
+                    globals_in[m] += symbol_find(&globals, (i32)m, object.strings + symbol->st_name) != nullptr;
+            }
+            if (globals_in[m] > most)
+                most = globals_in[m];
+        }
+        for (u32 m = 0; m < module_count; m++)
+        {
+            i32 group = group_in[m];
+            if (any_group ? group < 0 : (!most || globals_in[m] != most))
+                continue;
+            if (group >= 0)
+            {
+                taken[m][group] = true;
+                unit_of_group[m][group] = (i32)image->units.count;
+            }
+            Image_Unit *unit = array_add(&image->units);
+            unit->source = str_copy(command->file);
+            unit->object = str_copy(command->output);
+            unit->module = m;
         }
         elf_close(&object);
-        if (!member)
-            continue;
-        if (group >= 0)
-        {
-            taken[group] = true;
-            unit_of_group[group] = (i32)image->units.count;
-        }
-        Image_Unit *unit = array_add(&image->units);
-        unit->source = str_copy(command->file);
-        unit->object = str_copy(command->output);
     }
     for (u32 i = 0; i < image->symbols.count; i++)
     {
         Image_Symbol *symbol = &image->symbols[i];
         if (!symbol->global && symbol->unit >= 0)
-            symbol->unit = unit_of_group[symbol->unit];
+            symbol->unit = unit_of_group[symbol->module][symbol->unit];
+    }
+    for (u32 m = 0; m < module_count; m++)
+    {
+        free(taken[m]);
+        free(unit_of_group[m]);
     }
     free(taken);
     free(unit_of_group);
+    free(group_in);
+    free(globals_in);
     symbol_table_free(&globals);
     symbol_table_free(&seen_outputs);
 }
@@ -457,11 +585,11 @@ enum Elf_External_Kind
     ELF_EXTERNAL_THREAD_LOCAL,
 };
 
-// Finds a symbol a patch needs from outside itself: in the program first, then in the libraries it has loaded.
-// For a thread-local variable `address` is its offset from the thread pointer.
-static Elf_External_Kind elf_find_external(const char *name, bool thread_local_symbol, u64 *address)
+// Finds a symbol a patch for `module` needs from outside itself: in the program's modules first, then in the other
+// libraries it has loaded. For a thread-local variable `address` is its offset from the thread pointer.
+static Elf_External_Kind elf_find_external(u32 module, const char *name, bool thread_local_symbol, u64 *address)
 {
-    Symbol *known = symbol_find(&program_symbols, UNIT_GLOBAL, name);
+    Symbol *known = program_find_global(module, name);
     if (known)
     {
         *address = known->kind == SYMBOL_FUNCTION ? known->entries.data[0] : known->address;
@@ -482,55 +610,84 @@ static Elf_External_Kind elf_find_external(const char *name, bool thread_local_s
     return ELF_EXTERNAL_FUNCTION;
 }
 
-// Picks where the next patch will be loaded: an unused stretch of addresses close to the program.
-static u64 elf_pick_base(u64 size)
+struct Elf_Range
 {
-    static u64 next;
-    const u64 step = 2 * 1024 * 1024;
-    size = (size + step - 1) / step * step + step;
-    bool upward = elf_program_start < (4ull << 30); // A program at a fixed low address has no room below it.
-    if (!next)
-        next = upward ? (1ull << 30) : (elf_program_start - (256ull << 20)) / step * step;
+    u64 start, end;
+};
 
-    u8 *maps = nullptr;
-    size_t maps_size = 0;
+// Address ranges already handed to patches. A patch is loaded a moment after it is linked, so until then its
+// range does not show among the process's mappings.
+static Array<Elf_Range> elf_given;
+
+// Returns the mapping or handed-out range that overlaps the given addresses, or nullptr if they are free.
+static const Elf_Range *elf_find_overlap(const Array<Elf_Range> *used, u64 start, u64 end)
+{
+    for (u32 i = 0; i < used->count; i++)
+        if (used->data[i].start < end && used->data[i].end > start)
+            return &used->data[i];
+    return nullptr;
+}
+
+// Picks where the next patch for a module will be loaded: an unused stretch of addresses within reach of it.
+static u64 elf_pick_base(u32 module, u64 size)
+{
+    const u64 step = 2 * 1024 * 1024;
+    const u64 reach = 1792ull << 20; // Every byte of the module must be within 2 GB of every byte of the patch.
+    const u64 margin = 64ull << 20;  // Room left for the process's own new mappings, which go beside existing ones.
+    size = (size + step - 1) / step * step + step;
+    const Elf_Module *target = &elf_modules[module];
+
+    Array<Elf_Range> used = {};
+    for (u32 i = 0; i < elf_given.count; i++)
+        array_push(&used, elf_given[i]);
     FILE *file = fopen("/proc/self/maps", "r");
     if (file)
     {
-        Builder text = {};
         char line[512];
         while (fgets(line, sizeof(line), file))
-            builder_add(&text, line);
-        fclose(file);
-        maps = (u8 *)text.data;
-        maps_size = text.count;
-    }
-    for (int attempt = 0; attempt < 64; attempt++)
-    {
-        u64 base = upward ? next : next - size;
-        next = upward ? next + size : next - size;
-        bool free_range = true;
-        for (const char *line = (const char *)maps; line && line < (const char *)maps + maps_size && free_range;)
         {
             unsigned long long start = 0, end = 0;
-            if (sscanf(line, "%llx-%llx", &start, &end) == 2 && start < base + size && end > base)
-                free_range = false;
-            const char *newline = strchr(line, '\n');
-            line = newline ? newline + 1 : nullptr;
+            if (sscanf(line, "%llx-%llx", &start, &end) == 2)
+                array_push(&used, Elf_Range{start, end});
         }
-        if (free_range)
+        fclose(file);
+    }
+
+    u64 found = 0;
+    // Below the module first. A program at a fixed low address has no room below it.
+    if (target->start >= (4ull << 30))
+    {
+        u64 base = (target->start - 4 * margin - size) / step * step;
+        while (!found && target->end - base <= reach)
         {
-            free(maps);
-            return base;
+            const Elf_Range *overlap = elf_find_overlap(&used, base, base + size);
+            if (!overlap)
+                found = base;
+            else
+                base = (overlap->start - margin - size) / step * step;
         }
     }
-    free(maps);
-    return upward ? next : next - size;
+    u64 base = target->start < (4ull << 30) ? (1ull << 30) : (target->end + 4 * margin + step - 1) / step * step;
+    while (!found && base + size - target->start <= reach)
+    {
+        const Elf_Range *overlap = elf_find_overlap(&used, base, base + size);
+        if (!overlap)
+            found = base;
+        else
+            base = (overlap->end + margin + step - 1) / step * step;
+    }
+    array_free(&used);
+    // With nothing free the patch still links. It then loads wherever there is room, and applying it reports that
+    // it is out of reach.
+    if (!found)
+        found = base;
+    array_push(&elf_given, Elf_Range{found, found + size});
+    return found;
 }
 
 // The command that links patch objects into a library. It also writes the assembly file of stand-ins and adds it
 // to the link. Called with the program's symbol table locked.
-static void platform_link_command(const Command *command, const Patch_Unit *units, u32 unit_count, const char *library, Array<char *> *out)
+static void platform_link_command(const Command *command, u32 module, const Patch_Unit *units, u32 unit_count, const char *library, Array<char *> *out)
 {
     Symbol_Table defined = {}, wanted = {};
     Builder stubs = {};
@@ -558,7 +715,7 @@ static void platform_link_command(const Command *command, const Patch_Unit *unit
                 if (str_eq(name, "_GLOBAL_OFFSET_TABLE_") || str_eq(name, "_DYNAMIC"))
                     continue;
                 u64 address = 0;
-                Elf_External_Kind kind = elf_find_external(name, ELF64_ST_TYPE(symbol->st_info) == STT_TLS, &address);
+                Elf_External_Kind kind = elf_find_external(module, name, ELF64_ST_TYPE(symbol->st_info) == STT_TLS, &address);
                 // Destructors of statics are registered against this marker, which normally comes from the C
                 // start-up files a patch is linked without.
                 if (kind == ELF_EXTERNAL_MISSING && str_eq(name, "__dso_handle"))
@@ -599,7 +756,7 @@ static void platform_link_command(const Command *command, const Patch_Unit *unit
     const char *fixed[] = {"-pie", "-nostdlib", "-Wl,--no-relax", "-Wl,-e,0", "-Wl,--no-dynamic-linker", "-Wl,--build-id=none"};
     for (int i = 0; i < 6; i++)
         array_push(out, str_copy(fixed[i]));
-    array_push(out, str_printf("-Wl,-Ttext-segment=0x%llx", (unsigned long long)elf_pick_base(total_size * 2 + (1 << 20))));
+    array_push(out, str_printf("-Wl,-Ttext-segment=0x%llx", (unsigned long long)elf_pick_base(module, total_size * 2 + (1 << 20))));
     array_push(out, str_copy("-o"));
     array_push(out, str_copy(library));
     for (u32 i = 0; i < unit_count; i++)
@@ -666,7 +823,7 @@ static const Elf64_Sym *elf_symbol_before(const Elf *object, const Array<Elf_Ato
 }
 
 // Makes one object's code and data inside a loaded patch use the real variables and functions.
-static bool elf_fix_object(const Elf *object, const char *object_path, i32 unit, Symbol_Table *patch, Symbol_Table *markers,
+static bool elf_fix_object(u32 module, const Elf *object, const char *object_path, i32 unit, Symbol_Table *patch, Symbol_Table *markers,
                            Array<Code_Write> *code, Builder *error)
 {
     Array<Elf_Atom> atoms = {};
@@ -722,14 +879,14 @@ static bool elf_fix_object(const Elf *object, const char *object_path, i32 unit,
                 if (own)
                 {
                     // Defined by another file of this patch. Only a variable the program already has is re-aimed.
-                    Symbol *known = own->kind == SYMBOL_MUTABLE ? program_find(unit, true, name) : nullptr;
+                    Symbol *known = own->kind == SYMBOL_MUTABLE ? program_find_global(module, name) : nullptr;
                     if (!known || known->kind != SYMBOL_MUTABLE)
                         continue;
                     real = known->address;
                 }
                 else
                 {
-                    Elf_External_Kind kind = elf_find_external(name, symbol_type == STT_TLS, &real);
+                    Elf_External_Kind kind = elf_find_external(module, name, symbol_type == STT_TLS, &real);
                     if (kind == ELF_EXTERNAL_MISSING)
                         continue;
                     is_function = kind == ELF_EXTERNAL_FUNCTION;
@@ -746,7 +903,7 @@ static bool elf_fix_object(const Elf *object, const char *object_path, i32 unit,
                 if (!variable)
                     continue;
                 bool global = !elf_symbol_is_file_local(object, variable);
-                Symbol *known = program_find(unit, global, object->strings + variable->st_name);
+                Symbol *known = program_find(module, unit, global, object->strings + variable->st_name);
                 if (!known || known->kind != SYMBOL_MUTABLE)
                     continue;
                 real = known->address - variable->st_value;
@@ -755,7 +912,7 @@ static bool elf_fix_object(const Elf *object, const char *object_path, i32 unit,
             {
                 if (!elf_symbol_is_usable(object, symbol) || !elf_section_is_mutable(object, symbol->st_shndx))
                     continue;
-                Symbol *known = program_find(unit, !elf_symbol_is_file_local(object, symbol), name);
+                Symbol *known = program_find(module, unit, !elf_symbol_is_file_local(object, symbol), name);
                 if (!known || known->kind != SYMBOL_MUTABLE)
                     continue;
                 real = known->address;
@@ -797,9 +954,9 @@ static bool elf_fix_object(const Elf *object, const char *object_path, i32 unit,
     return ok;
 }
 
-// Loads a patch library and connects it to the running program. On success `image` lists what the patch defines,
-// with units numbered as in `units`.
-static bool platform_apply_patch(const char *library, const Patch_Unit *units, u32 unit_count, Image *image, Builder *error)
+// Loads a patch library for `module` and connects it to the running program. On success `image` lists what the
+// patch defines, with units numbered as in `units`.
+static bool platform_apply_patch(u32 module, const char *library, const Patch_Unit *units, u32 unit_count, Image *image, Builder *error)
 {
     if (!elf_mark_as_library(library))
     {
@@ -866,13 +1023,15 @@ static bool platform_apply_patch(const char *library, const Patch_Unit *units, u
         out->address = symbol->st_value + bias;
         out->kind = elf_symbol_kind(&loaded, symbol);
         out->global = global;
+        // A patch is linked like a program, which keeps "default" on the names a shared library would export.
+        out->exported = global && ELF64_ST_BIND(symbol->st_info) != STB_LOCAL && ELF64_ST_VISIBILITY(symbol->st_other) == STV_DEFAULT;
         out->unit = unit;
         symbol_add(&patch, global ? UNIT_GLOBAL : unit, out->name, out->kind, out->address);
     }
 
     Array<Code_Write> code = {};
     for (u32 u = 0; u < unit_count && ok; u++)
-        ok = elf_fix_object(&objects[u], units[u].object, units[u].unit, &patch, &markers, &code, error);
+        ok = elf_fix_object(module, &objects[u], units[u].object, units[u].unit, &patch, &markers, &code, error);
     if (ok && !os_write_code(code.data, code.count))
     {
         builder_add(error, "Could not write into the patch's code\n");

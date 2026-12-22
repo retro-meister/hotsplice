@@ -320,9 +320,21 @@ static void command_for_patch(const Command *command, const char *object, const 
         if (deoptimize)
             array_push(out, str_copy("-O0"));
 #if defined(__linux__)
-        // A patch is linked as position-independent code. Giving every function and variable a section of its
-        // own lets hotsplice tell which variable each reference in the object is to.
-        array_push(out, str_copy("-fPIE"));
+        // A patch is linked as position-independent code. A file of a shared library is already compiled that way
+        // (-fPIC), and has to stay so: it reaches the library's exported variables through pointers, which is what
+        // lets a patch find them when they live in the program. Giving every function and variable a section of
+        // its own lets hotsplice tell which variable each reference in the object is to.
+        bool library_code = false;
+        for (u32 i = 1; i < command->arguments.count; i++)
+        {
+            const char *argument = command->arguments.data[i];
+            if (str_eq(argument, "-fPIC") || str_eq(argument, "-fpic"))
+                library_code = true;
+            else if (str_starts(argument, "-fPIE") || str_starts(argument, "-fpie") || str_starts(argument, "-fno-pi") || str_starts(argument, "-fno-PI"))
+                library_code = false;
+        }
+        if (!library_code)
+            array_push(out, str_copy("-fPIE"));
         array_push(out, str_copy("-ffunction-sections"));
         array_push(out, str_copy("-fdata-sections"));
 #endif
