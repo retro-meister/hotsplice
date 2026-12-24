@@ -41,6 +41,11 @@ function(hotsplice_enable)
                 target_compile_options(${target} PRIVATE "$<${on}:-fpatchable-function-entry=18,16;-falign-functions=16>")
             endif()
             target_compile_options(${target} PRIVATE "$<${on}:-g;-fno-omit-frame-pointer>")
+            if(APPLE AND NOT type STREQUAL "STATIC_LIBRARY" AND NOT type STREQUAL "OBJECT_LIBRARY")
+                # In optimized builds Apple's linker merges identical functions, and then also drops the room before
+                # every function.
+                target_link_options(${target} PRIVATE "$<${on}:LINKER:-no_deduplicate>")
+            endif()
         endif()
     endforeach()
 endfunction()

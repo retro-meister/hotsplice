@@ -51,10 +51,11 @@ your own code with:
 | gcc and clang, everywhere | `-DHOTSPLICE_ENABLED=1 -g -fno-omit-frame-pointer` |
 | gcc and clang, arm64 | `-fpatchable-function-entry=5,4` |
 | gcc and clang, x64 | `-fpatchable-function-entry=18,16 -falign-functions=16` |
+| Apple clang, linking | `-Wl,-no_deduplicate`, and not `-Wl,-dead_strip` |
 | MSVC, compiling | `/DHOTSPLICE_ENABLED=1 /Zi /Gy` (`/Z7` works too) |
 | MSVC, linking | `/DEBUG /FUNCTIONPADMIN:16 /OPT:NOREF /OPT:NOICF /INCREMENTAL:NO` |
 
-A shared library of yours is built with the same flags, and on MSVC linked with the same ones. hotsplice itself goes
+A shared library of yours is built with the same flags, and on macOS and MSVC linked with the same ones. hotsplice itself goes
 into the executable only.
 
 On macOS and Linux a `compile_commands.json` must exist in the executable's folder or one above it. Pass its path

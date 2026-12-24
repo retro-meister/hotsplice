@@ -75,6 +75,21 @@ open(path, "w").write(text.replace(old, new))
 PY
 }
 
+if [ "$(uname)" = Darwin ]; then
+    echo "== The linked program"
+    # A reload also works without this room when the patch happens to load nearby, so it is checked by itself.
+    # The compiler's own helpers (___clang_...) never have it.
+    for module in host libshlib.dylib; do
+        without=$(otool -tV "$work/build/$module" | awk -v objects="$(nm -gU "$work"/build/CMakeFiles/{host,shlib}.dir/*.o | awk '$2 == "T" && $3 !~ /^___clang/ { print $3 }' | tr '\n' ' ')" '
+            BEGIN { count = split(objects, names, " "); for (i = 1; i <= count; i++) ours[names[i] ":"] = 1 }
+            $1 in ours { seen++; if (room < 4) print $1 }
+            { room = $2 == "nop" ? room + 1 : 0 }
+            END { if (!seen) print "no function found" }')
+        if [ -z "$without" ]; then echo "ok:   every function of $module has room for a jump"
+        else echo "FAIL: functions of $module without room for a jump: $(echo $without)"; failures=$((failures + 1)); fi
+    done
+fi
+
 echo "== Synchronized mode"
 start
 expect "the program starts with hotsplice on" "^start ok=1 compute=1 other=5" 30 0
